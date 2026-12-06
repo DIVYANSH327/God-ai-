@@ -1,5 +1,5 @@
 ## GOD-X VisionBench Pro — Live Demo
 
 <div align="center">
-  <img src="assets/godx-visionbench-demo.gif" width="100%" />
+![GOD-X VisionBench Demo](assets/godx-visionbench-demo.gif)  <img src="assets/godx-visionbench-demo.gif" width="100%" />
 </div>
