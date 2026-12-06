@@ -171,3 +171,123 @@ export const sentinelApprovalActionsRelations = relations(sentinelApprovalAction
     references: [sentinelAgents.id],
   }),
 }));
+
+// ============================================================================
+// GOD Quantum Shield v1.0 — Durable Multi-Instance Security State Tables (V-04)
+// Strictly stores metadata, public keys, nonces, and rate windows ONLY.
+// NEVER stores plaintext private keys, DEKs, KEKs, or master seeds.
+// ============================================================================
+
+export const qsKeyVersions = pgTable('qs_key_versions', {
+  version: integer('version').primaryKey(),
+  keyId: text('key_id').notNull().unique(),
+  algorithm: text('algorithm').notNull(),
+  kdf: text('kdf').notNull(),
+  kmsMode: text('kms_mode').notNull(),
+  kmsResourceRef: text('kms_resource_ref'),
+  kmsCryptoKeyVersionName: text('kms_crypto_key_version_name'),
+  kmsVersionState: text('kms_version_state').default('LOCAL_EPHEMERAL').notNull(),
+  status: text('status').notNull(), // 'active' | 'decrypt_only' | 'revoked'
+  fingerprintSha384: text('fingerprint_sha384').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  rotatedAt: timestamp('rotated_at'),
+  revokedAt: timestamp('revoked_at'),
+  revocationReason: text('revocation_reason'),
+  metadataJson: text('metadata_json').default('{}').notNull(),
+});
+
+export const qsKeyRevocations = pgTable('qs_key_revocations', {
+  id: text('id').primaryKey(),
+  keyId: text('key_id').notNull(),
+  versionId: integer('version_id').notNull(),
+  kmsCryptoKeyVersionName: text('kms_crypto_key_version_name'),
+  reason: text('reason').notNull(),
+  revokedAt: timestamp('revoked_at').defaultNow().notNull(),
+  authorizedAdmin: text('authorized_admin').notNull(),
+  auditEventId: text('audit_event_id').notNull(),
+  kmsActionTaken: text('kms_action_taken').notNull(),
+});
+
+export const qsKeyRotationEvents = pgTable('qs_key_rotation_events', {
+  id: text('id').primaryKey(),
+  timestamp: timestamp('timestamp').defaultNow().notNull(),
+  action: text('action').notNull(), // 'initial_provision' | 'rotation' | 'emergency_revocation'
+  fromVersion: integer('from_version'),
+  toVersion: integer('to_version'),
+  actor: text('actor').notNull(),
+  reason: text('reason').notNull(),
+  kmsCryptoKeyVersionName: text('kms_crypto_key_version_name'),
+});
+
+export const qsAgentIdentities = pgTable('qs_agent_identities', {
+  agentId: text('agent_id').primaryKey(),
+  agentName: text('agent_name').notNull(),
+  algorithm: text('algorithm').notNull(),
+  standard: text('standard').notNull(),
+  currentKeyId: text('current_key_id').notNull(),
+  currentKeyVersion: integer('current_key_version').default(1).notNull(),
+  publicKeyB64: text('public_key_b64').notNull(),
+  publicKeyFingerprintSha384: text('public_key_fingerprint_sha384').notNull(),
+  publicKeyBytes: integer('public_key_bytes').notNull(),
+  status: text('status').notNull(), // 'active' | 'revoked'
+  credentialTtlSeconds: integer('credential_ttl_seconds').notNull(),
+  issuedAt: timestamp('issued_at').notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+  revokedAt: timestamp('revoked_at'),
+  revocationReason: text('revocation_reason'),
+  permissionsJson: text('permissions_json').default('[]').notNull(),
+  messagesSigned: integer('messages_signed').default(0).notNull(),
+  verificationsPassed: integer('verifications_passed').default(0).notNull(),
+  verificationsFailed: integer('verifications_failed').default(0).notNull(),
+  rotationHistoryJson: text('rotation_history_json').default('[]').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const qsAgentKeyHistory = pgTable('qs_agent_key_history', {
+  keyId: text('key_id').primaryKey(),
+  agentId: text('agent_id').notNull(),
+  keyVersion: integer('key_version').notNull(),
+  algorithm: text('algorithm').notNull(),
+  publicKeyB64: text('public_key_b64').notNull(),
+  publicKeyFingerprintSha384: text('public_key_fingerprint_sha384').notNull(),
+  publicKeyBytes: integer('public_key_bytes').notNull(),
+  status: text('status').notNull(), // 'active' | 'rotated' | 'revoked'
+  issuedAt: timestamp('issued_at').notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+  revokedAt: timestamp('revoked_at'),
+  actor: text('actor').notNull(),
+});
+
+export const qsReplayNonces = pgTable('qs_replay_nonces', {
+  replayKey: text('replay_key').primaryKey(),
+  scope: text('scope').notNull(), // 'agent_message' | 'kaggle_api'
+  nonce: text('nonce').notNull(),
+  agentId: text('agent_id'),
+  requestId: text('request_id'),
+  observedTimestamp: timestamp('observed_timestamp').notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const qsRateLimits = pgTable('qs_rate_limits', {
+  bucketKey: text('bucket_key').primaryKey(),
+  principalId: text('principal_id').notNull(),
+  operation: text('operation').notNull(),
+  requestCount: integer('request_count').default(0).notNull(),
+  windowStartMs: text('window_start_ms').notNull(),
+  windowMs: integer('window_ms').notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const qsAuditEvents = pgTable('qs_audit_events', {
+  id: text('id').primaryKey(),
+  timestamp: timestamp('timestamp').defaultNow().notNull(),
+  eventType: text('event_type').notNull(),
+  severity: text('severity').notNull(),
+  actor: text('actor').notNull(),
+  target: text('target').notNull(),
+  detail: text('detail').notNull(),
+  verified: text('verified').notNull(), // 'true' | 'false'
+});
+

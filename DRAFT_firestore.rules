@@ -249,7 +249,7 @@ service cloud.firestore {
         isValidId(data.userId) &&
         data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
         data.category is string && data.category.size() <= 24 &&
-        (data.category == 'auth' || data.category == 'chat' || data.category == 'security' || data.category == 'settings' || data.category == 'memory' || data.category == 'task' || data.category == 'network' || data.category == 'research' || data.category == 'knowledge' || data.category == 'behaviour') &&
+        (data.category == 'auth' || data.category == 'chat' || data.category == 'security' || data.category == 'sentinel' || data.category == 'discovery' || data.category == 'kaggle' || data.category == 'voice' || data.category == 'agents' || data.category == 'integrations' || data.category == 'settings' || data.category == 'memory' || data.category == 'task' || data.category == 'network' || data.category == 'research' || data.category == 'knowledge' || data.category == 'behaviour') &&
         data.severity is string && data.severity.size() <= 16 &&
         (data.severity == 'info' || data.severity == 'warning' || data.severity == 'critical') &&
         data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 320 &&
@@ -388,7 +388,7 @@ service cloud.firestore {
         isValidId(data.userId) &&
         data.label is string && data.label.size() >= 1 && data.label.size() <= 120 &&
         data.entityType is string && data.entityType.size() <= 24 &&
-        (data.entityType == 'concept' || data.entityType == 'organization' || data.entityType == 'technology' || data.entityType == 'asset' || data.entityType == 'threat' || data.entityType == 'protocol') &&
+        (data.entityType == 'concept' || data.entityType == 'organization' || data.entityType == 'technology' || data.entityType == 'asset' || data.entityType == 'threat' || data.entityType == 'protocol' || data.entityType == 'vulnerability' || data.entityType == 'framework' || data.entityType == 'infrastructure') &&
         data.claim is string && data.claim.size() >= 1 && data.claim.size() <= 600 &&
         data.sourceTitle is string && data.sourceTitle.size() >= 1 && data.sourceTitle.size() <= 160 &&
         data.sourceUri is string && data.sourceUri.size() <= 1024 &&
@@ -441,6 +441,721 @@ service cloud.firestore {
         data.explanation is string && data.explanation.size() >= 1 && data.explanation.size() <= 2000 &&
         isBoundedStringList(data.sourceRefs, 12) &&
         data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint 11: GRI v0.5 TechAnalysis (Frontend / Backend / Server)
+    function isValidTechAnalysis(data, analysisId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'target',
+          'category',
+          'title',
+          'summary',
+          'detectedTechnologies',
+          'securityHeaders',
+          'dnsSummary',
+          'certSummary',
+          'sources',
+          'confidenceScore',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'target',
+          'category',
+          'title',
+          'summary',
+          'detectedTechnologies',
+          'securityHeaders',
+          'dnsSummary',
+          'certSummary',
+          'sources',
+          'confidenceScore',
+          'createdAt'
+        ]) &&
+        data.id == analysisId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.target is string && data.target.size() >= 1 && data.target.size() <= 240 &&
+        data.category is string && data.category.size() <= 16 &&
+        (data.category == 'frontend' || data.category == 'backend' || data.category == 'server') &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 6000 &&
+        isBoundedStringList(data.detectedTechnologies, 20) &&
+        isBoundedStringList(data.securityHeaders, 15) &&
+        isBoundedStringList(data.dnsSummary, 20) &&
+        isBoundedStringList(data.certSummary, 15) &&
+        isBoundedMapList(data.sources, 15) &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint 12: GRI v0.5 CveAdvisory
+    function isValidCveAdvisory(data, advisoryId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'cveId',
+          'title',
+          'vendorProduct',
+          'severity',
+          'cvssScore',
+          'cisaKev',
+          'owaspCategory',
+          'affectedVersions',
+          'mitigation',
+          'sourceUri',
+          'publishedDate',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'cveId',
+          'title',
+          'vendorProduct',
+          'severity',
+          'cvssScore',
+          'cisaKev',
+          'owaspCategory',
+          'affectedVersions',
+          'mitigation',
+          'sourceUri',
+          'publishedDate',
+          'createdAt'
+        ]) &&
+        data.id == advisoryId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.cveId is string && data.cveId.size() >= 1 && data.cveId.size() <= 40 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.vendorProduct is string && data.vendorProduct.size() >= 1 && data.vendorProduct.size() <= 160 &&
+        data.severity is string && data.severity.size() <= 16 &&
+        (data.severity == 'critical' || data.severity == 'high' || data.severity == 'medium' || data.severity == 'low' || data.severity == 'unknown') &&
+        data.cvssScore is number && data.cvssScore >= 0 && data.cvssScore <= 10 &&
+        data.cisaKev is bool &&
+        data.owaspCategory is string && data.owaspCategory.size() >= 1 && data.owaspCategory.size() <= 120 &&
+        data.affectedVersions is string && data.affectedVersions.size() >= 1 && data.affectedVersions.size() <= 300 &&
+        data.mitigation is string && data.mitigation.size() >= 1 && data.mitigation.size() <= 2000 &&
+        data.sourceUri is string && data.sourceUri.size() <= 1024 &&
+        data.publishedDate is string && data.publishedDate.size() >= 1 && data.publishedDate.size() <= 40 &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint 13: GRI v0.5 ResearchMonitor
+    function isValidResearchMonitor(data, monitorId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'name',
+          'target',
+          'monitorType',
+          'cadence',
+          'rateLimitPerHour',
+          'sourcePolicy',
+          'enabled',
+          'lastRunSummary',
+          'lastRunAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'name',
+          'target',
+          'monitorType',
+          'cadence',
+          'rateLimitPerHour',
+          'sourcePolicy',
+          'enabled',
+          'lastRunSummary',
+          'lastRunAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == monitorId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        data.target is string && data.target.size() >= 1 && data.target.size() <= 240 &&
+        data.monitorType is string && data.monitorType.size() <= 24 &&
+        (data.monitorType == 'web_topic' || data.monitorType == 'website_tech' || data.monitorType == 'server_dns' || data.monitorType == 'cve_advisory') &&
+        data.cadence is string && data.cadence.size() <= 16 &&
+        (data.cadence == 'hourly' || data.cadence == 'daily' || data.cadence == 'weekly') &&
+        data.rateLimitPerHour is int && data.rateLimitPerHour >= 1 && data.rateLimitPerHour <= 12 &&
+        data.sourcePolicy is string && data.sourcePolicy.size() <= 32 &&
+        (data.sourcePolicy == 'respect_robots_strict' || data.sourcePolicy == 'official_advisories_only' || data.sourcePolicy == 'public_docs_only') &&
+        data.enabled is bool &&
+        data.lastRunSummary is string && data.lastRunSummary.size() <= 300 &&
+        data.lastRunAtMs is number && data.lastRunAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 14: GOD Sentinel v0.6.0 Real-Time Heartbeat Ping
+    function isValidSentinelHeartbeat(data, heartbeatId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'agentId',
+          'hostname',
+          'region',
+          'health',
+          'cpuPercent',
+          'ramPercent',
+          'diskPercent',
+          'loadAvg1',
+          'latencyMs',
+          'dataOrigin',
+          'observedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'agentId',
+          'hostname',
+          'region',
+          'health',
+          'cpuPercent',
+          'ramPercent',
+          'diskPercent',
+          'loadAvg1',
+          'latencyMs',
+          'dataOrigin',
+          'observedAt'
+        ]) &&
+        data.id == heartbeatId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        isValidId(data.agentId) &&
+        data.hostname is string && data.hostname.size() >= 1 && data.hostname.size() <= 120 &&
+        data.region is string && data.region.size() >= 1 && data.region.size() <= 64 &&
+        data.health is string && data.health.size() <= 16 &&
+        (data.health == 'healthy' || data.health == 'warning' || data.health == 'critical') &&
+        data.cpuPercent is int && data.cpuPercent >= 0 && data.cpuPercent <= 100 &&
+        data.ramPercent is int && data.ramPercent >= 0 && data.ramPercent <= 100 &&
+        data.diskPercent is int && data.diskPercent >= 0 && data.diskPercent <= 100 &&
+        data.loadAvg1 is number && data.loadAvg1 >= 0 && data.loadAvg1 <= 1000 &&
+        data.latencyMs is int && data.latencyMs >= 0 && data.latencyMs <= 60000 &&
+        data.dataOrigin is string && data.dataOrigin.size() <= 24 &&
+        (data.dataOrigin == 'real_telemetry' || data.dataOrigin == 'synthetic_demo') &&
+        data.observedAt is timestamp;
+    }
+
+    // Validation Blueprint 15: Kaggle Research Lab Experiment Run (/kaggle_runs/{runId})
+    function isValidKaggleRun(data, runId) {
+      return data.keys().hasAll([
+          'runId',
+          'ownerUid',
+          'tenantId',
+          'experimentName',
+          'notebookSlug',
+          'modelName',
+          'framework',
+          'status',
+          'datasetProvenance',
+          'metrics',
+          'resultSummary',
+          'runTimestamp',
+          'sourceChannel',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'runId',
+          'ownerUid',
+          'tenantId',
+          'experimentName',
+          'notebookSlug',
+          'modelName',
+          'framework',
+          'status',
+          'datasetProvenance',
+          'metrics',
+          'resultSummary',
+          'runTimestamp',
+          'sourceChannel',
+          'createdAt'
+        ]) &&
+        data.runId == runId &&
+        isValidId(data.runId) &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.ownerUid) &&
+        data.tenantId is string && data.tenantId.size() >= 1 && data.tenantId.size() <= 64 &&
+        data.experimentName is string && data.experimentName.size() >= 1 && data.experimentName.size() <= 160 &&
+        data.notebookSlug is string && data.notebookSlug.size() >= 1 && data.notebookSlug.size() <= 160 &&
+        data.modelName is string && data.modelName.size() >= 1 && data.modelName.size() <= 120 &&
+        data.framework is string && data.framework.size() >= 1 && data.framework.size() <= 64 &&
+        data.status is string && data.status.size() <= 16 &&
+        (data.status == 'completed' || data.status == 'running' || data.status == 'failed' || data.status == 'aborted') &&
+        data.datasetProvenance is map &&
+        data.datasetProvenance.keys().hasOnly(['datasetRef', 'version', 'sourceUrl', 'checksumSha256', 'license']) &&
+        data.datasetProvenance.datasetRef is string && data.datasetProvenance.datasetRef.size() >= 1 && data.datasetProvenance.datasetRef.size() <= 200 &&
+        data.metrics is map && data.metrics.size() >= 1 && data.metrics.size() <= 32 &&
+        data.resultSummary is string && data.resultSummary.size() >= 1 && data.resultSummary.size() <= 2000 &&
+        data.runTimestamp is string && data.runTimestamp.size() >= 1 && data.runTimestamp.size() <= 64 &&
+        data.sourceChannel is string && data.sourceChannel.size() <= 32 &&
+        (data.sourceChannel == 'kaggle_webhook_staged' || data.sourceChannel == 'direct_client_import') &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint 16: Autonomous Discovery Engine v0.7 DiscoveredAsset
+    function isValidDiscoveryLifecycle(state) {
+      return state is string && state.size() <= 32 && (
+        state == 'DISCOVERED' ||
+        state == 'RESEARCHING' ||
+        state == 'OWNERSHIP_UNVERIFIED' ||
+        state == 'AUTHORIZATION_REQUIRED' ||
+        state == 'ELIGIBLE_FOR_ENROLLMENT' ||
+        state == 'ENROLLMENT_PENDING' ||
+        state == 'ENROLLED' ||
+        state == 'MONITORING' ||
+        state == 'OFFLINE' ||
+        state == 'REVOKED'
+      );
+    }
+
+    function isValidDiscoveredAsset(data, assetId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'hostname',
+          'domain',
+          'category',
+          'lifecycleState',
+          'publicDnsRecords',
+          'observedTechnologies',
+          'source',
+          'sourceProvenance',
+          'confidenceScore',
+          'confidenceExplanation',
+          'ownershipVerified',
+          'deploymentAuthorized',
+          'enrolledAgentId',
+          'heartbeatVerified',
+          'relationships',
+          'riskNotes',
+          'firstDiscoveredAt',
+          'lastSeenAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'hostname',
+          'domain',
+          'category',
+          'lifecycleState',
+          'publicDnsRecords',
+          'observedTechnologies',
+          'source',
+          'sourceProvenance',
+          'confidenceScore',
+          'confidenceExplanation',
+          'ownershipVerified',
+          'deploymentAuthorized',
+          'enrolledAgentId',
+          'heartbeatVerified',
+          'relationships',
+          'riskNotes',
+          'firstDiscoveredAt',
+          'lastSeenAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == assetId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.hostname is string && data.hostname.size() >= 1 && data.hostname.size() <= 160 &&
+        data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 160 &&
+        data.category is string && data.category.size() <= 24 &&
+        (data.category == 'server' || data.category == 'endpoint' || data.category == 'database' || data.category == 'web_server' || data.category == 'cloud_workload' || data.category == 'network_device') &&
+        isValidDiscoveryLifecycle(data.lifecycleState) &&
+        isBoundedStringList(data.publicDnsRecords, 12) &&
+        isBoundedStringList(data.observedTechnologies, 12) &&
+        data.source is string && data.source.size() <= 36 &&
+        (data.source == 'public_dns_ct' || data.source == 'public_http_fingerprint' || data.source == 'authorized_gcp_connector' || data.source == 'authorized_private_connector') &&
+        data.sourceProvenance is string && data.sourceProvenance.size() >= 1 && data.sourceProvenance.size() <= 200 &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        data.confidenceExplanation is string && data.confidenceExplanation.size() >= 1 && data.confidenceExplanation.size() <= 400 &&
+        data.ownershipVerified is bool &&
+        data.deploymentAuthorized is bool &&
+        data.enrolledAgentId is string && data.enrolledAgentId.size() <= 128 &&
+        data.heartbeatVerified is bool &&
+        isBoundedStringList(data.relationships, 12) &&
+        isBoundedStringList(data.riskNotes, 10) &&
+        data.firstDiscoveredAt is string && data.firstDiscoveredAt.size() >= 1 && data.firstDiscoveredAt.size() <= 64 &&
+        data.lastSeenAt is string && data.lastSeenAt.size() >= 1 && data.lastSeenAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 17: Autonomous Discovery Engine v0.7 DiscoveryRun
+    function isValidDiscoveryRun(data, runId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'scopeTarget',
+          'scopeType',
+          'status',
+          'assetsDiscovered',
+          'assetsDeduplicated',
+          'summary',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'scopeTarget',
+          'scopeType',
+          'status',
+          'assetsDiscovered',
+          'assetsDeduplicated',
+          'summary',
+          'createdAt'
+        ]) &&
+        data.id == runId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.scopeTarget is string && data.scopeTarget.size() >= 1 && data.scopeTarget.size() <= 180 &&
+        data.scopeType is string && data.scopeType.size() <= 24 &&
+        (data.scopeType == 'public_domain' || data.scopeType == 'gcp_project' || data.scopeType == 'private_connector') &&
+        data.status is string && data.status.size() <= 32 &&
+        (data.status == 'completed' || data.status == 'authorization_required' || data.status == 'failed') &&
+        data.assetsDiscovered is int && data.assetsDiscovered >= 0 && data.assetsDiscovered <= 1000 &&
+        data.assetsDeduplicated is int && data.assetsDeduplicated >= 0 && data.assetsDeduplicated <= 1000 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 600 &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint 18: Multi-Agent Engine v0.8 AgentRegistryConfig
+    function isValidAgentRegistryConfig(data, agentDocId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'agentId',
+          'name',
+          'role',
+          'category',
+          'enabled',
+          'tokenBudget',
+          'timeoutMs',
+          'toolPermissions',
+          'systemInstructions',
+          'isCustom',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'agentId',
+          'name',
+          'role',
+          'category',
+          'enabled',
+          'tokenBudget',
+          'timeoutMs',
+          'toolPermissions',
+          'systemInstructions',
+          'isCustom',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == agentDocId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        isValidId(data.agentId) &&
+        data.agentId.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 160 &&
+        data.category is string && data.category.size() <= 24 &&
+        (data.category == 'intelligence' || data.category == 'defense' || data.category == 'engineering' || data.category == 'governance') &&
+        data.enabled is bool &&
+        data.tokenBudget is int && data.tokenBudget >= 500 && data.tokenBudget <= 30000 &&
+        data.timeoutMs is int && data.timeoutMs >= 5000 && data.timeoutMs <= 120000 &&
+        isBoundedStringList(data.toolPermissions, 12) &&
+        data.systemInstructions is string && data.systemInstructions.size() >= 1 && data.systemInstructions.size() <= 2000 &&
+        data.isCustom is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 19: Multi-Agent Engine v0.8 AgentMission
+    function isValidMissionStatus(status) {
+      return status is string && status.size() <= 24 && (
+        status == 'queued' ||
+        status == 'running' ||
+        status == 'paused' ||
+        status == 'awaiting_approval' ||
+        status == 'completed' ||
+        status == 'failed' ||
+        status == 'cancelled'
+      );
+    }
+
+    function isValidAgentMission(data, missionId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'objective',
+          'targetScope',
+          'authorizedScopeConfirmed',
+          'status',
+          'selectedAgents',
+          'unifiedAnswer',
+          'executiveSummary',
+          'verifiedFactsCount',
+          'hypothesesCount',
+          'contradictionsCount',
+          'overallConfidence',
+          'estimatedTokensUsed',
+          'elapsedMs',
+          'stepsExecuted',
+          'modelUsed',
+          'knowledgeRelationships',
+          'timelineSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'objective',
+          'targetScope',
+          'authorizedScopeConfirmed',
+          'status',
+          'selectedAgents',
+          'unifiedAnswer',
+          'executiveSummary',
+          'verifiedFactsCount',
+          'hypothesesCount',
+          'contradictionsCount',
+          'overallConfidence',
+          'estimatedTokensUsed',
+          'elapsedMs',
+          'stepsExecuted',
+          'modelUsed',
+          'knowledgeRelationships',
+          'timelineSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == missionId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.objective is string && data.objective.size() >= 1 && data.objective.size() <= 1500 &&
+        data.targetScope is string && data.targetScope.size() <= 180 &&
+        data.authorizedScopeConfirmed is bool &&
+        isValidMissionStatus(data.status) &&
+        isBoundedStringList(data.selectedAgents, 12) &&
+        data.unifiedAnswer is string && data.unifiedAnswer.size() <= 4500 &&
+        data.executiveSummary is string && data.executiveSummary.size() <= 700 &&
+        data.verifiedFactsCount is int && data.verifiedFactsCount >= 0 && data.verifiedFactsCount <= 500 &&
+        data.hypothesesCount is int && data.hypothesesCount >= 0 && data.hypothesesCount <= 500 &&
+        data.contradictionsCount is int && data.contradictionsCount >= 0 && data.contradictionsCount <= 200 &&
+        data.overallConfidence is number && data.overallConfidence >= 0 && data.overallConfidence <= 100 &&
+        data.estimatedTokensUsed is int && data.estimatedTokensUsed >= 0 && data.estimatedTokensUsed <= 200000 &&
+        data.elapsedMs is int && data.elapsedMs >= 0 && data.elapsedMs <= 600000 &&
+        data.stepsExecuted is int && data.stepsExecuted >= 0 && data.stepsExecuted <= 50 &&
+        data.modelUsed is string && data.modelUsed.size() >= 1 && data.modelUsed.size() <= 64 &&
+        isBoundedMapList(data.knowledgeRelationships, 12) &&
+        isBoundedStringList(data.timelineSummary, 25) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 20: Multi-Agent Engine v0.8 AgentTaskOutput
+    function isValidAgentTaskOutput(data, outputId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'missionId',
+          'taskId',
+          'agentId',
+          'agentName',
+          'status',
+          'delegatedBy',
+          'delegationDepth',
+          'durationMs',
+          'estimatedTokens',
+          'summary',
+          'verifiedEvidence',
+          'hypotheses',
+          'contradictions',
+          'uncertainties',
+          'recommendedNextSteps',
+          'confidenceScore',
+          'toolsUsed',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'missionId',
+          'taskId',
+          'agentId',
+          'agentName',
+          'status',
+          'delegatedBy',
+          'delegationDepth',
+          'durationMs',
+          'estimatedTokens',
+          'summary',
+          'verifiedEvidence',
+          'hypotheses',
+          'contradictions',
+          'uncertainties',
+          'recommendedNextSteps',
+          'confidenceScore',
+          'toolsUsed',
+          'createdAt'
+        ]) &&
+        data.id == outputId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        isValidId(data.missionId) &&
+        data.taskId is string && data.taskId.size() >= 1 && data.taskId.size() <= 128 &&
+        data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 64 &&
+        data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 80 &&
+        data.status is string && data.status.size() <= 24 &&
+        (data.status == 'queued' || data.status == 'running' || data.status == 'completed' || data.status == 'failed' || data.status == 'cancelled' || data.status == 'skipped') &&
+        data.delegatedBy is string && data.delegatedBy.size() >= 1 && data.delegatedBy.size() <= 80 &&
+        data.delegationDepth is int && data.delegationDepth >= 0 && data.delegationDepth <= 5 &&
+        data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000 &&
+        data.estimatedTokens is int && data.estimatedTokens >= 0 && data.estimatedTokens <= 100000 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2200 &&
+        isBoundedMapList(data.verifiedEvidence, 15) &&
+        isBoundedStringList(data.hypotheses, 12) &&
+        isBoundedStringList(data.contradictions, 8) &&
+        isBoundedStringList(data.uncertainties, 8) &&
+        isBoundedStringList(data.recommendedNextSteps, 8) &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        isBoundedStringList(data.toolsUsed, 10) &&
+        data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint 21: Multi-Agent Engine v0.8 AgentApproval
+    function isValidAgentApproval(data, approvalId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'missionId',
+          'agentId',
+          'operationSummary',
+          'targetScope',
+          'status',
+          'riskLevel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'missionId',
+          'agentId',
+          'operationSummary',
+          'targetScope',
+          'status',
+          'riskLevel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == approvalId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        isValidId(data.missionId) &&
+        data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 64 &&
+        data.operationSummary is string && data.operationSummary.size() >= 1 && data.operationSummary.size() <= 400 &&
+        data.targetScope is string && data.targetScope.size() <= 180 &&
+        data.status is string && data.status.size() <= 16 &&
+        (data.status == 'pending' || data.status == 'approved' || data.status == 'rejected' || data.status == 'revoked') &&
+        data.riskLevel is string && data.riskLevel.size() <= 16 &&
+        (data.riskLevel == 'medium' || data.riskLevel == 'high') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 22: Multi-Agent Engine v0.8 ExternalConnectorConfig
+    function isValidExternalConnectorConfig(data, connectorDocId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'connectorId',
+          'status',
+          'endpointUrl',
+          'authMode',
+          'scopeAllowlist',
+          'humanApprovalRequired',
+          'lastHealthCheckAt',
+          'lastHealthSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'userId',
+          'connectorId',
+          'status',
+          'endpointUrl',
+          'authMode',
+          'scopeAllowlist',
+          'humanApprovalRequired',
+          'lastHealthCheckAt',
+          'lastHealthSummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id == connectorDocId &&
+        isValidId(data.id) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.userId) &&
+        data.connectorId is string && data.connectorId.size() <= 32 &&
+        (data.connectorId == 'kali_linux_connector' || data.connectorId == 'artex_connector' || data.connectorId == 'cloud_research_nodes') &&
+        data.status is string && data.status.size() <= 24 &&
+        (data.status == 'NOT_CONNECTED' || data.status == 'REVOKED') &&
+        data.endpointUrl is string && data.endpointUrl.size() <= 240 &&
+        data.authMode is string && data.authMode.size() >= 1 && data.authMode.size() <= 120 &&
+        isBoundedStringList(data.scopeAllowlist, 15) &&
+        data.humanApprovalRequired is bool &&
+        data.lastHealthCheckAt is string && data.lastHealthCheckAt.size() <= 64 &&
+        data.lastHealthSummary is string && data.lastHealthSummary.size() <= 400 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Top-Level Owner-Isolated Kaggle Experiment Runs Collection (/kaggle_runs/{runId})
+    match /kaggle_runs/{runId} {
+      allow get: if isSignedIn() &&
+        isValidId(runId) &&
+        existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn() &&
+        existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(runId) &&
+        isValidKaggleRun(incoming(), runId) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(runId) &&
+        existing().ownerUid == request.auth.uid;
     }
 
     // Root User Workspace Profile
@@ -777,6 +1492,399 @@ service cloud.firestore {
         allow delete: if isVerifiedOwner(userId) &&
           isValidId(userId) &&
           isValidId(insightId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // GRI v0.5: Frontend, Backend & Server Technology Analyses
+      match /techAnalyses/{analysisId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(analysisId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(analysisId) &&
+          isValidTechAnalysis(incoming(), analysisId) &&
+          incoming().createdAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(analysisId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // GRI v0.5: Public CVE, CISA KEV & OWASP Advisories
+      match /cveAdvisories/{advisoryId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(advisoryId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(advisoryId) &&
+          isValidCveAdvisory(incoming(), advisoryId) &&
+          incoming().createdAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(advisoryId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // GRI v0.5: Continuous Research Discovery Monitors
+      match /researchMonitors/{monitorId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(monitorId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(monitorId) &&
+          isValidResearchMonitor(incoming(), monitorId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(monitorId) &&
+          isValidResearchMonitor(incoming(), monitorId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['cadence', 'rateLimitPerHour', 'sourcePolicy', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastRunSummary', 'lastRunAtMs', 'updatedAt'])
+          ) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(monitorId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // GOD Sentinel v0.6.0: Real-Time Server Health Heartbeat Pings
+      match /sentinelHeartbeats/{heartbeatId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(heartbeatId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(heartbeatId) &&
+          isValidSentinelHeartbeat(incoming(), heartbeatId) &&
+          userExistsOrCreating(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(heartbeatId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Autonomous Discovery Engine v0.7: Discovered Assets Inventory
+      match /discoveredAssets/{assetId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(assetId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(assetId) &&
+          isValidDiscoveredAsset(incoming(), assetId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(assetId) &&
+          isValidDiscoveredAsset(incoming(), assetId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['publicDnsRecords', 'observedTechnologies', 'lastSeenAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['ownershipVerified', 'deploymentAuthorized', 'lifecycleState', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['lifecycleState', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['enrolledAgentId', 'heartbeatVerified', 'lifecycleState', 'updatedAt'])
+          ) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(assetId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Autonomous Discovery Engine v0.7: Discovery Run History
+      match /discoveryRuns/{runId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(runId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(runId) &&
+          isValidDiscoveryRun(incoming(), runId) &&
+          incoming().createdAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(runId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Multi-Agent Engine v0.8: Agent Marketplace Registry & Configs
+      match /agentConfigs/{agentDocId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(agentDocId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(agentDocId) &&
+          isValidAgentRegistryConfig(incoming(), agentDocId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(agentDocId) &&
+          isValidAgentRegistryConfig(incoming(), agentDocId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().agentId == existing().agentId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'tokenBudget',
+              'timeoutMs',
+              'systemInstructions',
+              'toolPermissions',
+              'updatedAt'
+            ])
+          ) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(agentDocId) &&
+          existing().userId == request.auth.uid &&
+          existing().isCustom == true &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Multi-Agent Engine v0.8: GOD Commander Missions
+      match /agentMissions/{missionId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(missionId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(missionId) &&
+          isValidAgentMission(incoming(), missionId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(missionId) &&
+          isValidAgentMission(incoming(), missionId) &&
+          existing().status != 'cancelled' &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(missionId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Multi-Agent Engine v0.8: Immutable Specialist Task Outputs & Evidence
+      match /agentOutputs/{outputId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(outputId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(outputId) &&
+          isValidAgentTaskOutput(incoming(), outputId) &&
+          incoming().createdAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(outputId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Multi-Agent Engine v0.8: Human Approval Governance Records
+      match /agentApprovals/{approvalId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(approvalId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(approvalId) &&
+          isValidAgentApproval(incoming(), approvalId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(approvalId) &&
+          isValidAgentApproval(incoming(), approvalId) &&
+          (existing().status == 'pending' || incoming().status == 'revoked') &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().missionId == existing().missionId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if false;
+      }
+
+      // Multi-Agent Engine v0.8: Future External Connectors Policy Store
+      match /externalConnectors/{connectorDocId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(connectorDocId) &&
+          existing().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId) &&
+          existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(connectorDocId) &&
+          isValidExternalConnectorConfig(incoming(), connectorDocId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userExistsOrCreating(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(connectorDocId) &&
+          isValidExternalConnectorConfig(incoming(), connectorDocId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().connectorId == existing().connectorId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'endpointUrl',
+              'scopeAllowlist',
+              'humanApprovalRequired',
+              'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastHealthCheckAt',
+              'lastHealthSummary',
+              'status',
+              'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'endpointUrl',
+              'scopeAllowlist',
+              'lastHealthSummary',
+              'updatedAt'
+            ])
+          ) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(connectorDocId) &&
           existing().userId == request.auth.uid &&
           exists(/databases/$(database)/documents/users/$(userId));
       }

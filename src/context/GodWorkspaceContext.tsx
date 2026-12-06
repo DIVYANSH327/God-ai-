@@ -37,10 +37,29 @@ import {
   testFirestoreConnection,
 } from '../lib/firebase';
 import {
+  canQueryCloudConversation,
+  isPreviewConversationId,
+  resolveWritableCloudConversationId,
+  sanitizeConversationIdForAuthTransition,
+} from '../lib/conversationState';
+import {
   GOD_CORE_MODEL,
   deriveConversationTitle,
   evaluateGodCoreRouting,
 } from '../shared/godCoreLogic';
+import {
+  buildInlineVisionRequestPayload,
+  classifyInlineVisionFailure,
+  formatVisionAnalysisAsMarkdown,
+  type ChatImageAttachment,
+  type EphemeralChatVisionMeta,
+} from '../shared/chatComposerLogic';
+import {
+  consumeGodCoreSseResponse,
+  shouldPersistAssistantMessage,
+} from '../shared/chatStreamClient';
+import { detectSpokenLanguage } from '../shared/voiceLogic';
+import type { LiveCameraAnalysisResult } from '../visionbench/liveCameraLogic';
 import {
   SCHEMA_LIMITS,
   createSafeId,
@@ -87,6 +106,14 @@ export type CapabilityPermissionKey =
   | 'allowLocalBridge'
   | 'allowAutomationQueue';
 
+export interface FailedChatGeneration {
+  prompt: string;
+  attachment: ChatImageAttachment | null;
+  error: string;
+  spokenResponse: boolean;
+  timestampMs: number;
+}
+
 interface GodWorkspaceContextValue {
   authReady: boolean;
   firebaseUser: User | null;
@@ -111,14 +138,30 @@ interface GodWorkspaceContextValue {
   prefillChatInput: string;
   clearPrefillChatInput: () => void;
   messages: MessageRecord[];
+  ephemeralVisionByMessageId: Record<string, EphemeralChatVisionMeta>;
   deleteConversation: (conversationId: string) => Promise<void>;
 
   isStreamingChat: boolean;
   streamingText: string;
   streamingMeta: IntentClassificationResult | null;
   chatError: string | null;
+  failedGeneration: FailedChatGeneration | null;
   clearChatError: () => void;
-  sendChatMessage: (prompt: string) => Promise<void>;
+  clearFailedGeneration: () => void;
+  retryLastFailedGeneration: () => Promise<{
+    assistantMessageId: string;
+    replyText: string;
+    language: 'en' | 'hi';
+  } | null>;
+  sendChatMessage: (
+    prompt: string,
+    attachment?: ChatImageAttachment | null,
+    options?: { spokenResponse?: boolean }
+  ) => Promise<{
+    assistantMessageId: string;
+    replyText: string;
+    language: 'en' | 'hi';
+  } | null>;
   abortActiveStream: () => void;
 
   tasks: TaskRecord[];
@@ -344,7 +387,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     return params.get('autostart') === '1';
   });
 
-  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const [activeSection, setActiveSection] = useState<NavSection>('chat');
   const [systemInfo, setSystemInfo] = useState<SystemServerInfo | null>(null);
 
   // Preview state (used only when isPreviewMode && !firebaseUser)
@@ -371,11 +414,15 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
 
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [prefillChatInput, setPrefillChatInput] = useState<string>('');
+  const [ephemeralVisionByMessageId, setEphemeralVisionByMessageId] = useState<
+    Record<string, EphemeralChatVisionMeta>
+  >({});
 
   const [isStreamingChat, setIsStreamingChat] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [streamingMeta, setStreamingMeta] = useState<IntentClassificationResult | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [failedGeneration, setFailedGeneration] = useState<FailedChatGeneration | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
 
   // Fetch non-sensitive backend system info
@@ -412,11 +459,13 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
         setCloudMessages([]);
         setCloudTasks([]);
         setCloudAuditEvents([]);
+        setActiveConversationId((prev) => sanitizeConversationIdForAuthTransition(prev, false));
         setAuthReady(true);
         return;
       }
 
       setIsPreviewMode(false);
+      setActiveConversationId((prev) => sanitizeConversationIdForAuthTransition(prev, true));
 
       const userPath = `users/${user.uid}`;
       const privatePath = `users/${user.uid}/private/account`;
@@ -641,7 +690,11 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
 
   // Listen to active conversation's messages in Firestore
   useEffect(() => {
-    if (!firebaseUser || bootstrapReadyUid !== firebaseUser.uid || !activeConversationId) {
+    if (
+      !firebaseUser ||
+      bootstrapReadyUid !== firebaseUser.uid ||
+      !canQueryCloudConversation(activeConversationId)
+    ) {
       setCloudMessages([]);
       return;
     }
@@ -651,7 +704,8 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     const unsub = onSnapshot(
       query(
         collection(db, 'users', uid, 'conversations', activeConversationId, 'messages'),
-        where('userId', '==', uid)
+        where('userId', '==', uid),
+        where('conversationId', '==', activeConversationId)
       ),
       (snap) => {
         const now = Date.now();
@@ -678,12 +732,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     return () => unsub();
   }, [firebaseUser, bootstrapReadyUid, activeConversationId]);
 
-  // Auto-select most recent conversation in preview mode if none selected
-  useEffect(() => {
-    if (!firebaseUser && isPreviewMode && activeConversationId === null && previewConversations.length > 0) {
-      setActiveConversationId(previewConversations[0].id);
-    }
-  }, [firebaseUser, isPreviewMode, activeConversationId, previewConversations]);
+  // Preview mode keeps Recent Chats available in the sidebar without overriding New Chat.
 
   const recordAuditEvent = useCallback(
     async (params: {
@@ -743,6 +792,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   const signOutUser = useCallback(async () => {
     streamAbortRef.current?.abort();
     setActiveConversationId(null);
+    setEphemeralVisionByMessageId({});
     setIsPreviewMode(false);
     await firebaseSignOut(auth);
   }, []);
@@ -750,13 +800,12 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   const enterPreviewMode = useCallback(() => {
     setAuthError(null);
     setIsPreviewMode(true);
-    if (previewConversations.length > 0) {
-      setActiveConversationId(previewConversations[0].id);
-    }
-  }, [previewConversations]);
+    setActiveSection('chat');
+  }, []);
 
   const exitPreviewMode = useCallback(() => {
     setIsPreviewMode(false);
+    setActiveConversationId((prev) => (isPreviewConversationId(prev) ? null : prev));
   }, []);
 
   const activeProfile: UserProfileRecord = firebaseUser
@@ -806,6 +855,11 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     setChatError(null);
   }, []);
 
+  const clearFailedGeneration = useCallback(() => {
+    setFailedGeneration(null);
+    setChatError(null);
+  }, []);
+
   const abortActiveStream = useCallback(() => {
     if (streamAbortRef.current) {
       streamAbortRef.current.abort();
@@ -817,15 +871,27 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   }, []);
 
   const sendChatMessage = useCallback(
-    async (rawPrompt: string) => {
+    async (
+      rawPrompt: string,
+      attachment?: ChatImageAttachment | null,
+      options?: { spokenResponse?: boolean }
+    ): Promise<{
+      assistantMessageId: string;
+      replyText: string;
+      language: 'en' | 'hi';
+    } | null> => {
       setChatError(null);
-      const validation = validateChatPrompt(rawPrompt);
+      setFailedGeneration(null);
+      const effectiveRawPrompt =
+        rawPrompt.trim() || (attachment ? 'Describe this image and highlight any key details.' : '');
+      const validation = validateChatPrompt(effectiveRawPrompt);
       if (!validation.valid) {
         setChatError(validation.error || 'Enter a message before sending.');
-        return;
+        return null;
       }
 
       const prompt = validation.sanitizedPrompt;
+      const detectedLanguage = detectSpokenLanguage(prompt, 'auto');
       const preflight = evaluateGodCoreRouting({
         prompt,
         executionMode: activeProfile.executionMode,
@@ -846,19 +912,29 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
           severity: preflight.executedBy === 'blocked-policy' ? 'critical' : 'warning',
           summary: `${preflight.agentModuleNote} (${prompt.slice(0, 90)})`,
         });
-        return;
+        return null;
       }
 
       // Preview session: honest auth notice without faking Gemini output
       if (!firebaseUser) {
         setChatError(
-          'Live Gemini Cloud execution requires Google Sign-In so your Firebase ID token can authenticate against the server-side GOD Core endpoint and save encrypted history to Cloud Firestore.'
+          attachment
+            ? 'Sign in with Google to analyze attached images with the authenticated Gemini Vision backend and save history to Cloud Firestore.'
+            : 'Live Gemini Cloud execution requires Google Sign-In so your Firebase ID token can authenticate against the server-side GOD Core endpoint and save encrypted history to Cloud Firestore.'
         );
-        return;
+        return null;
       }
 
       const uid = firebaseUser.uid;
-      let convId = activeConversationId;
+      const effectiveIntent: IntentCategory = attachment ? 'vision' : preflight.intent;
+      const userMessageContent = attachment
+        ? `[Image attached: ${sanitizeBoundedString(attachment.fileName, 80, 'image')}]\n${prompt}`
+        : prompt;
+
+      let convId = resolveWritableCloudConversationId(
+        activeConversationId,
+        cloudConversations.map((c) => c.id)
+      );
       let currentMessageCount = 0;
       let currentTitle = deriveConversationTitle(prompt);
 
@@ -870,7 +946,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
             id: convId,
             userId: uid,
             title: sanitizeBoundedString(currentTitle, SCHEMA_LIMITS.CONVERSATION_TITLE_MAX, 'New Thread'),
-            lastIntent: preflight.intent,
+            lastIntent: effectiveIntent,
             lastMessagePreview: sanitizeBoundedString(prompt, SCHEMA_LIMITS.MESSAGE_PREVIEW_MAX, ''),
             messageCount: 1,
             createdAt: serverTimestamp(),
@@ -887,31 +963,160 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
         currentTitle = existingConv?.title || currentTitle;
       }
 
-      // Persist user message
+      // Persist user message (never storing raw image bytes in Firestore without consent)
       const userMsgId = createSafeId('msg');
       const userMsgPath = `users/${uid}/conversations/${convId}/messages/${userMsgId}`;
+      if (attachment) {
+        setEphemeralVisionByMessageId((prev) => ({
+          ...prev,
+          [userMsgId]: {
+            image: attachment,
+            question: prompt,
+            spokenResponseRequested: Boolean(options?.spokenResponse),
+          },
+        }));
+      }
+
       try {
         await setDoc(doc(db, 'users', uid, 'conversations', convId, 'messages', userMsgId), {
           id: userMsgId,
           conversationId: convId,
           userId: uid,
           role: 'user',
-          content: prompt,
-          intent: preflight.intent,
-          agentModuleNote: 'Operator Input',
+          content: sanitizeBoundedString(userMessageContent, SCHEMA_LIMITS.MESSAGE_CONTENT_MAX, prompt),
+          intent: effectiveIntent,
+          agentModuleNote: attachment ? 'Operator Multimodal Input' : 'Operator Input',
           modelUsed: 'operator',
           createdAt: serverTimestamp(),
         });
 
         await updateDoc(doc(db, 'users', uid, 'conversations', convId), {
           title: sanitizeBoundedString(currentTitle, SCHEMA_LIMITS.CONVERSATION_TITLE_MAX, 'Thread'),
-          lastIntent: preflight.intent,
+          lastIntent: effectiveIntent,
           lastMessagePreview: sanitizeBoundedString(prompt, SCHEMA_LIMITS.MESSAGE_PREVIEW_MAX, ''),
           messageCount: currentMessageCount,
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, userMsgPath);
+      }
+
+      // Multimodal image path via existing authenticated Gemini Vision backend
+      if (attachment) {
+        const controller = new AbortController();
+        streamAbortRef.current = controller;
+        setIsStreamingChat(true);
+        setStreamingText('');
+        setStreamingMeta({
+          ...preflight,
+          intent: 'vision',
+          agentModuleNote: 'Analyzing attached image via authenticated Gemini Vision backend...',
+        });
+
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const visionPayload = buildInlineVisionRequestPayload(attachment, prompt);
+          const res = await fetch('/api/visionbench/live-camera/analyze', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify(visionPayload),
+            signal: controller.signal,
+          });
+
+          const payload = (await res.json().catch(() => ({}))) as {
+            analysis?: LiveCameraAnalysisResult;
+            error?: string;
+          };
+
+          if (!res.ok || !payload.analysis) {
+            throw new Error(classifyInlineVisionFailure(res.status, payload.error));
+          }
+
+          const formattedMarkdown = sanitizeBoundedString(
+            formatVisionAnalysisAsMarkdown(payload.analysis, prompt),
+            SCHEMA_LIMITS.MESSAGE_CONTENT_MAX,
+            'Image analyzed.'
+          );
+          const modelUsed = sanitizeBoundedString(
+            payload.analysis.modelName || GOD_CORE_MODEL,
+            SCHEMA_LIMITS.MODEL_USED_MAX,
+            GOD_CORE_MODEL
+          );
+          const assistantMsgId = createSafeId('msg');
+          const assistantPath = `users/${uid}/conversations/${convId}/messages/${assistantMsgId}`;
+
+          // Keep structured verified observations & ephemeral thumbnail linked in client session only
+          setEphemeralVisionByMessageId((prev) => ({
+            ...prev,
+            [assistantMsgId]: {
+              image: attachment,
+              question: prompt,
+              analysis: payload.analysis,
+              spokenResponseRequested: Boolean(options?.spokenResponse),
+            },
+          }));
+
+          try {
+            await setDoc(doc(db, 'users', uid, 'conversations', convId, 'messages', assistantMsgId), {
+              id: assistantMsgId,
+              conversationId: convId,
+              userId: uid,
+              role: 'assistant',
+              content: formattedMarkdown,
+              intent: 'vision',
+              agentModuleNote: `Gemini Vision analysis (${modelUsed})`,
+              modelUsed,
+              createdAt: serverTimestamp(),
+            });
+
+            await updateDoc(doc(db, 'users', uid, 'conversations', convId), {
+              title: sanitizeBoundedString(currentTitle, SCHEMA_LIMITS.CONVERSATION_TITLE_MAX, 'Thread'),
+              lastIntent: 'vision',
+              lastMessagePreview: sanitizeBoundedString(formattedMarkdown, SCHEMA_LIMITS.MESSAGE_PREVIEW_MAX, ''),
+              messageCount: currentMessageCount + 1,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.WRITE, assistantPath);
+          }
+
+          await recordAuditEvent({
+            action: 'GOD_VISION_CHAT_COMPLETED',
+            category: 'chat',
+            severity: 'info',
+            summary: `Analyzed attached image (${attachment.mimeType}) via ${modelUsed}.`,
+          });
+
+          return {
+            assistantMessageId: assistantMsgId,
+            replyText: payload.analysis.answer || payload.analysis.sceneDescription || formattedMarkdown,
+            language: detectedLanguage,
+          };
+        } catch (err) {
+          const errorMessage =
+            err instanceof DOMException && err.name === 'AbortError'
+              ? 'Image analysis cancelled. Your prompt and image were preserved so you can retry.'
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          setChatError(errorMessage);
+          setFailedGeneration({
+            prompt,
+            attachment: attachment ?? null,
+            error: errorMessage,
+            spokenResponse: Boolean(options?.spokenResponse),
+            timestampMs: Date.now(),
+          });
+          return null;
+        } finally {
+          streamAbortRef.current = null;
+          setIsStreamingChat(false);
+          setStreamingText('');
+          setStreamingMeta(null);
+        }
       }
 
       // Stream response from server-side GOD Core
@@ -921,7 +1126,6 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       setStreamingText('');
       setStreamingMeta(preflight);
 
-      let accumulated = '';
       let finalIntent: IntentCategory = preflight.intent;
       let finalNote = preflight.agentModuleNote;
       let finalModel = GOD_CORE_MODEL;
@@ -953,55 +1157,35 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
           throw new Error(errPayload.error || `GOD Core request failed (${response.status}).`);
         }
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+        const streamResult = await consumeGodCoreSseResponse(response, {
+          onMeta: (meta) => {
+            finalIntent = meta.intent;
+            finalNote = meta.agentModuleNote;
+            setStreamingMeta(meta);
+          },
+          onDelta: (_delta, accumulatedText) => {
+            setStreamingText(accumulatedText);
+          },
+        });
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+        if (streamResult.modelUsed) finalModel = streamResult.modelUsed;
+        if (streamResult.agentModuleNote) finalNote = streamResult.agentModuleNote;
 
-          const blocks = buffer.split('\n\n');
-          buffer = blocks.pop() || '';
-
-          for (const block of blocks) {
-            const lines = block.split('\n');
-            let eventType = 'message';
-            let dataRaw = '';
-            for (const line of lines) {
-              if (line.startsWith('event:')) {
-                eventType = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataRaw += line.slice(5).trim();
-              }
-            }
-            if (!dataRaw) continue;
-            const parsed = JSON.parse(dataRaw) as Record<string, unknown>;
-
-            if (eventType === 'meta') {
-              const meta = parsed as unknown as IntentClassificationResult;
-              finalIntent = meta.intent;
-              finalNote = meta.agentModuleNote;
-              setStreamingMeta(meta);
-            } else if (eventType === 'delta') {
-              const deltaText = typeof parsed.text === 'string' ? parsed.text : '';
-              accumulated += deltaText;
-              setStreamingText(accumulated);
-            } else if (eventType === 'done') {
-              if (typeof parsed.modelUsed === 'string') finalModel = parsed.modelUsed;
-              if (typeof parsed.agentModuleNote === 'string') finalNote = parsed.agentModuleNote;
-            } else if (eventType === 'error') {
-              throw new Error(typeof parsed.error === 'string' ? parsed.error : 'GOD Core stream error.');
-            }
-          }
+        if (!shouldPersistAssistantMessage({ ok: true, content: streamResult.text })) {
+          throw new Error(
+            'Model stream finished without valid response content. Your prompt was preserved so you can retry.'
+          );
         }
 
         const cleanedOutput = sanitizeBoundedString(
-          accumulated,
-          SCHEMA_LIMITS.MESSAGE_CONTENT_MAX,
-          'No response content returned by model.'
+          streamResult.text,
+          SCHEMA_LIMITS.MESSAGE_CONTENT_MAX
         );
+        if (!cleanedOutput) {
+          throw new Error(
+            'Model stream finished without valid response content. Your prompt was preserved so you can retry.'
+          );
+        }
 
         const assistantMsgId = createSafeId('msg');
         const assistantPath = `users/${uid}/conversations/${convId}/messages/${assistantMsgId}`;
@@ -1036,12 +1220,28 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
           severity: 'info',
           summary: `Classified [${finalIntent}] and streamed response via ${finalModel}.`,
         });
+
+        return {
+          assistantMessageId: assistantMsgId,
+          replyText: cleanedOutput,
+          language: detectedLanguage,
+        };
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          setChatError('Active stream aborted.');
-        } else {
-          setChatError(err instanceof Error ? err.message : String(err));
-        }
+        const errorMessage =
+          err instanceof DOMException && err.name === 'AbortError'
+            ? 'Generation stopped by user. Your prompt was preserved so you can retry.'
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        setChatError(errorMessage);
+        setFailedGeneration({
+          prompt,
+          attachment: attachment ?? null,
+          error: errorMessage,
+          spokenResponse: Boolean(options?.spokenResponse),
+          timestampMs: Date.now(),
+        });
+        return null;
       } finally {
         streamAbortRef.current = null;
         setIsStreamingChat(false);
@@ -1059,6 +1259,14 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       recordAuditEvent,
     ]
   );
+
+  const retryLastFailedGeneration = useCallback(async () => {
+    if (!failedGeneration) return null;
+    const retryTarget = failedGeneration;
+    return sendChatMessage(retryTarget.prompt, retryTarget.attachment, {
+      spokenResponse: retryTarget.spokenResponse,
+    });
+  }, [failedGeneration, sendChatMessage]);
 
   const deleteConversation = useCallback(
     async (conversationId: string) => {
@@ -1081,12 +1289,20 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
         return;
       }
 
+      if (!canQueryCloudConversation(conversationId)) {
+        if (activeConversationId === conversationId) {
+          setActiveConversationId(null);
+        }
+        return;
+      }
+
       const uid = firebaseUser.uid;
       const convPath = `users/${uid}/conversations/${conversationId}`;
       try {
         const msgsQuery = query(
           collection(db, 'users', uid, 'conversations', conversationId, 'messages'),
-          where('userId', '==', uid)
+          where('userId', '==', uid),
+          where('conversationId', '==', conversationId)
         );
         const msgSnaps = await getDocs(msgsQuery);
 
@@ -1375,12 +1591,16 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       prefillChatInput,
       clearPrefillChatInput,
       messages,
+      ephemeralVisionByMessageId,
       deleteConversation,
       isStreamingChat,
       streamingText,
       streamingMeta,
       chatError,
+      failedGeneration,
       clearChatError,
+      clearFailedGeneration,
+      retryLastFailedGeneration,
       sendChatMessage,
       abortActiveStream,
       tasks,
@@ -1414,12 +1634,16 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       prefillChatInput,
       clearPrefillChatInput,
       messages,
+      ephemeralVisionByMessageId,
       deleteConversation,
       isStreamingChat,
       streamingText,
       streamingMeta,
       chatError,
+      failedGeneration,
       clearChatError,
+      clearFailedGeneration,
+      retryLastFailedGeneration,
       sendChatMessage,
       abortActiveStream,
       tasks,

@@ -9,19 +9,16 @@ import {
   GOD_CORE_MODEL,
   GOD_CORE_VERSION,
   PROVIDER_DESCRIPTORS,
-  evaluateGodCoreRouting,
 } from './src/shared/godCoreLogic.ts';
 import { GIN_VERSION, SENSOR_NODE_SPECS } from './src/shared/ginAnalytics.ts';
 import { GRI_VERSION } from './src/shared/griAnalytics.ts';
 import { SENTINEL_VERSION } from './src/shared/sentinelTypes.ts';
-import {
-  ALLOWED_EXECUTION_MODES,
-  SCHEMA_LIMITS,
-  validateChatPrompt,
-} from './src/shared/validation.ts';
-import type { ExecutionMode } from './src/shared/types.ts';
 import type { NetworkAssetRecord } from './src/shared/ginTypes.ts';
-import { geminiCloudProvider, type ChatTurnInput } from './src/server/providers.ts';
+import {
+  formatUpstreamGeminiError,
+  geminiCloudProvider,
+} from './src/server/providers.ts';
+import { createGodCoreChatRouter } from './src/server/chatRoutes.ts';
 import {
   analyzeTelemetryWithBrain,
   executeGroundedWebResearch,
@@ -36,32 +33,43 @@ import {
   searchPublicCveIntelligence,
 } from './src/server/griConnectors.ts';
 import { createSentinelRouter } from './src/server/sentinelRoutes.ts';
+import { createKaggleRouter } from './src/server/kaggleRoutes.ts';
+import { createDiscoveryRouter } from './src/server/discoveryRoutes.ts';
+import { createVoiceRouter } from './src/server/voiceRoutes.ts';
+import { createMultiAgentRouter } from './src/server/multiAgentRoutes.ts';
+import { createQuantumShieldRouter } from './src/server/quantumShieldRoutes.ts';
+import { createVisionBenchRouter } from './src/server/visionBenchRoutes.ts';
+import { createGodxLlmRouter } from './src/server/godxLlmRoutes.ts';
+import {
+  createAuthMiddlewares,
+  type AuthenticatedRequest,
+} from './src/server/authMiddleware.ts';
+import {
+  getQuantumShield,
+  initializeQuantumShieldAsync,
+} from './src/server/quantumShieldCrypto.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Per-UID sliding-window rate limiter (Security & Governance)
+// Per-UID shared durable rate limiter (Security & Governance — persisted via SecurityStateStore)
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 25;
-const uidRequestWindows = new Map<string, number[]>();
 
-function checkUidRateLimit(uid: string): { allowed: boolean; remaining: number; retryAfterSec: number } {
-  const now = Date.now();
-  const timestamps = (uidRequestWindows.get(uid) || []).filter(
-    (ts) => now - ts < RATE_LIMIT_WINDOW_MS
-  );
-  if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
-    const oldest = timestamps[0] || now;
-    const retryAfterSec = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
-    uidRequestWindows.set(uid, timestamps);
-    return { allowed: false, remaining: 0, retryAfterSec };
-  }
-  timestamps.push(now);
-  uidRequestWindows.set(uid, timestamps);
+async function checkUidRateLimit(
+  uid: string
+): Promise<{ allowed: boolean; remaining: number; retryAfterSec: number; limit: number }> {
+  const result = await getQuantumShield().getStateStore().rateLimits.consume({
+    principalId: uid,
+    operation: 'god_api_uid',
+    maxRequests: RATE_LIMIT_MAX_REQUESTS,
+    windowMs: RATE_LIMIT_WINDOW_MS,
+  });
   return {
-    allowed: true,
-    remaining: Math.max(0, RATE_LIMIT_MAX_REQUESTS - timestamps.length),
-    retryAfterSec: 0,
+    allowed: result.allowed,
+    remaining: result.remaining,
+    retryAfterSec: result.retryAfterSec,
+    limit: result.limit,
   };
 }
 
@@ -75,88 +83,76 @@ function getFirebaseAdminAuth() {
   return getAdminAuth(adminApp);
 }
 
-interface AuthenticatedRequest extends Request {
-  authUser?: {
-    uid: string;
-    email?: string;
-  };
-}
-
-async function requireVerifiedFirebaseUser(
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction
-): Promise<void> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({
-      error: 'Authentication required. Sign in with Google to run live GOD Core & GIN intelligence.',
-    });
-    return;
-  }
-
-  const idToken = authHeader.slice('Bearer '.length).trim();
-  if (!idToken) {
-    res.status(401).json({ error: 'Missing Firebase authentication token.' });
-    return;
-  }
-
-  try {
+const { requireVerifiedFirebaseUser, requireVerifiedAdmin } = createAuthMiddlewares({
+  verifyIdToken: async (idToken: string) => {
     const adminAuth = getFirebaseAdminAuth();
     // verifyIdToken(idToken) verifies cryptographic JWT signature & projectId without requiring IAM
-    const decoded = await adminAuth.verifyIdToken(idToken);
-    if (!decoded.email_verified) {
-      res.status(403).json({
-        error: 'Verified Google account email is required to execute GOD Core requests.',
+    return adminAuth.verifyIdToken(idToken);
+  },
+  checkRateLimit: (uid: string) => checkUidRateLimit(uid),
+  onAdminDenied: ({ uid, email, path: reqPath, method }) => {
+    try {
+      getQuantumShield().recordAudit({
+        eventType: 'ADMIN_ACCESS_DENIED',
+        severity: 'warning',
+        actor: email || uid,
+        target: `${method} ${reqPath}`,
+        detail: `Denied non-admin access attempt to privileged endpoint ${method} ${reqPath}.`,
+        verified: false,
       });
-      return;
+    } catch {
+      // Never mask the HTTP 403 response if audit logging fails
     }
+  },
+});
 
-    const rate = checkUidRateLimit(decoded.uid);
-    res.setHeader('X-RateLimit-Limit', String(RATE_LIMIT_MAX_REQUESTS));
-    res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
-    if (!rate.allowed) {
-      res.setHeader('Retry-After', String(rate.retryAfterSec));
-      res.status(429).json({
-        error: `Rate limit exceeded (${RATE_LIMIT_MAX_REQUESTS} req/min). Retry in ${rate.retryAfterSec}s.`,
-      });
-      return;
-    }
-
-    req.authUser = {
-      uid: decoded.uid,
-      email: decoded.email,
-    };
-    next();
-  } catch {
-    res.status(401).json({
-      error: 'Invalid or expired session token. Please sign in with Google again.',
-    });
-  }
-}
-
-function formatUpstreamGeminiError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
-    return 'Gemini API authentication error. Please check your GEMINI_API_KEY in the Settings > Secrets panel.';
-  }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
-    return 'Gemini API rate limit or quota reached. Wait a moment or attach a billing-enabled key in Settings > Secrets.';
-  }
-  if (raw.includes('NOT_FOUND') || raw.includes('404')) {
-    return `Requested Gemini model (${GOD_CORE_MODEL}) was not found by the upstream API.`;
-  }
-  return raw || 'Unexpected error communicating with GOD Core Gemini service.';
-}
 
 async function startServer() {
+  // V-02 & V-04 Fail-Closed Startup Guard: eagerly initialize durable SecurityStateStore
+  // and Quantum Shield (including Google Cloud KMS verification in production) before
+  // configuring routes or binding the HTTP socket. If NODE_ENV=production and
+  // GOD_KMS_KEY_RESOURCE or durable shared storage is missing/unreachable, abort startup.
+  await initializeQuantumShieldAsync();
+
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // GOD Quantum Shield v1.0: Defense-in-depth transport & security headers
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=()');
+    const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+    if (proto === 'https' || req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
+    }
+    next();
+  });
+
+  // Mount route groups with dedicated payload limits BEFORE global 512kb JSON middleware
+  app.use('/api/integrations/kaggle', createKaggleRouter(requireVerifiedAdmin));
+  app.use('/api/voice', createVoiceRouter(requireVerifiedFirebaseUser));
+  app.use(
+    '/api/visionbench',
+    createVisionBenchRouter({ requireVerifiedUser: requireVerifiedFirebaseUser })
+  );
+
   app.use(express.json({ limit: '512kb' }));
 
   app.use('/api/sentinel', createSentinelRouter(requireVerifiedFirebaseUser));
+  app.use('/api/discovery', createDiscoveryRouter(requireVerifiedFirebaseUser));
+  app.use('/api/agents', createMultiAgentRouter(requireVerifiedFirebaseUser));
+  app.use(
+    '/api/quantum-shield',
+    createQuantumShieldRouter(requireVerifiedFirebaseUser, requireVerifiedAdmin)
+  );
+  app.use(
+    '/api/godx-llm',
+    createGodxLlmRouter({ requireVerifiedUser: requireVerifiedFirebaseUser })
+  );
 
   // Read-only non-sensitive runtime status endpoint
   app.get('/api/system/info', (_req: Request, res: Response) => {
@@ -398,146 +394,13 @@ async function startServer() {
     }
   );
 
-  // Protected intent classification endpoint
-  app.post(
-    '/api/god-core/classify',
-    requireVerifiedFirebaseUser,
-    (req: AuthenticatedRequest, res: Response) => {
-      const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
-      const check = validateChatPrompt(rawPrompt);
-      if (!check.valid) {
-        res.status(400).json({ error: check.error });
-        return;
-      }
-
-      const rawMode = req.body?.executionMode;
-      const executionMode: ExecutionMode = ALLOWED_EXECUTION_MODES.includes(rawMode)
-        ? rawMode
-        : 'cloud';
-      const emergencyStop = Boolean(req.body?.emergencyStop);
-
-      const classification = evaluateGodCoreRouting({
-        prompt: check.sanitizedPrompt,
-        executionMode,
-        emergencyStop,
-        pairedLocalNodesCount: 0,
-      });
-
-      res.json({ classification });
-    }
-  );
-
-  // Protected GOD Core streaming chat endpoint (SSE)
-  app.post(
-    '/api/god-core/chat',
-    requireVerifiedFirebaseUser,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const rawMessage = typeof req.body?.message === 'string' ? req.body.message : '';
-      const promptCheck = validateChatPrompt(rawMessage);
-      if (!promptCheck.valid) {
-        res.status(400).json({ error: promptCheck.error });
-        return;
-      }
-
-      const rawMode = req.body?.executionMode;
-      const executionMode: ExecutionMode = ALLOWED_EXECUTION_MODES.includes(rawMode)
-        ? rawMode
-        : 'cloud';
-      const emergencyStop = Boolean(req.body?.emergencyStop);
-
-      const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
-      const sanitizedHistory: ChatTurnInput[] = [];
-      for (const item of rawHistory.slice(-16)) {
-        if (
-          item &&
-          typeof item === 'object' &&
-          (item.role === 'user' || item.role === 'assistant') &&
-          typeof item.content === 'string'
-        ) {
-          sanitizedHistory.push({
-            role: item.role,
-            content: item.content.slice(0, SCHEMA_LIMITS.MESSAGE_CONTENT_MAX),
-          });
-        }
-      }
-
-      const routing = evaluateGodCoreRouting({
-        prompt: promptCheck.sanitizedPrompt,
-        executionMode,
-        emergencyStop,
-        pairedLocalNodesCount: 0,
-      });
-
-      if (routing.executedBy === 'blocked-emergency-stop') {
-        res.status(423).json({
-          error: routing.policyBlockedReason,
-          classification: routing,
-        });
-        return;
-      }
-
-      if (routing.executedBy === 'blocked-policy') {
-        res.status(403).json({
-          error: routing.policyBlockedReason,
-          classification: routing,
-        });
-        return;
-      }
-
-      if (routing.executedBy === 'blocked-local-unpaired') {
-        res.status(409).json({
-          error: routing.policyBlockedReason,
-          classification: routing,
-        });
-        return;
-      }
-
-      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.flushHeaders?.();
-
-      const writeSse = (event: string, payload: unknown) => {
-        if (!res.writableEnded) {
-          res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
-        }
-      };
-
-      writeSse('meta', routing);
-
-      let clientClosed = false;
-      req.on('close', () => {
-        clientClosed = true;
-      });
-
-      try {
-        for await (const chunkText of geminiCloudProvider.streamCompletion({
-          prompt: promptCheck.sanitizedPrompt,
-          history: sanitizedHistory,
-          classifiedIntent: routing.intent,
-          agentModuleNote: routing.agentModuleNote,
-        })) {
-          if (clientClosed) break;
-          writeSse('delta', { text: chunkText });
-        }
-
-        if (!clientClosed) {
-          writeSse('done', {
-            modelUsed: GOD_CORE_MODEL,
-            intent: routing.intent,
-            agentModuleNote: routing.agentModuleNote,
-          });
-        }
-      } catch (err) {
-        writeSse('error', {
-          error: formatUpstreamGeminiError(err),
-        });
-      } finally {
-        if (!res.writableEnded) {
-          res.end();
-        }
-      }
-    }
+  // Protected GOD Core classification and streaming chat router (SSE lifecycle hardened)
+  app.use(
+    '/api/god-core',
+    createGodCoreChatRouter({
+      requireVerifiedUser: requireVerifiedFirebaseUser,
+      provider: geminiCloudProvider,
+    })
   );
 
   if (process.env.NODE_ENV !== 'production') {
@@ -560,4 +423,10 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error(
+    '[GOD-X FATAL STARTUP ERROR] Refusing to start HTTP server:',
+    err instanceof Error ? err.message : String(err)
+  );
+  process.exit(1);
+});

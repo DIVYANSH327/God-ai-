@@ -1,6 +1,13 @@
 export type NavSection =
   | 'dashboard'
+  | 'visionbench'
+  | 'quantum_shield'
+  | 'agent_command'
+  | 'agent_marketplace'
+  | 'integrations'
   | 'sentinel'
+  | 'discovery'
+  | 'kaggle'
   | 'research'
   | 'webintel'
   | 'serverintel'
@@ -16,6 +23,8 @@ export type NavSection =
   | 'memory'
   | 'security'
   | 'automation'
+  | 'my_llm'
+  | 'tools'
   | 'settings';
 
 export type IntentCategory =
@@ -39,6 +48,11 @@ export type AuditCategory =
   | 'chat'
   | 'security'
   | 'sentinel'
+  | 'discovery'
+  | 'kaggle'
+  | 'voice'
+  | 'agents'
+  | 'integrations'
   | 'settings'
   | 'memory'
   | 'task'

@@ -154,7 +154,7 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "action": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "category": { "type": "string", "enum": ["auth", "chat", "security", "sentinel", "settings", "memory", "task", "network", "research", "knowledge", "behaviour"], "maxLength": 24 },
+        "category": { "type": "string", "enum": ["auth", "chat", "security", "sentinel", "discovery", "kaggle", "voice", "agents", "integrations", "settings", "memory", "task", "network", "research", "knowledge", "behaviour"], "maxLength": 24 },
         "severity": { "type": "string", "enum": ["info", "warning", "critical"], "maxLength": 16 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 320 },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -324,6 +324,192 @@
         "observedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "agentId", "hostname", "region", "health", "cpuPercent", "ramPercent", "diskPercent", "loadAvg1", "latencyMs", "dataOrigin", "observedAt"]
+    },
+    "KaggleRun": {
+      "title": "KaggleRun",
+      "description": "Verified Kaggle machine learning experiment report storing dataset provenance, model metrics, results, timestamps, and tenant ownership.",
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "experimentName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "notebookSlug": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "modelName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "framework": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["completed", "running", "failed", "aborted"], "maxLength": 16 },
+        "datasetProvenance": { "type": "object" },
+        "metrics": { "type": "object" },
+        "resultSummary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "runTimestamp": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sourceChannel": { "type": "string", "enum": ["kaggle_webhook_staged", "direct_client_import"], "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["runId", "ownerUid", "tenantId", "experimentName", "notebookSlug", "modelName", "framework", "status", "datasetProvenance", "metrics", "resultSummary", "runTimestamp", "sourceChannel", "createdAt"]
+    },
+    "DiscoveredAsset": {
+      "title": "DiscoveredAsset",
+      "description": "Autonomous Discovery Engine v0.7 asset record with classification, provenance, ownership verification, and 10-state Sentinel enrollment lifecycle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostname": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "domain": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["server", "endpoint", "database", "web_server", "cloud_workload", "network_device"], "maxLength": 24 },
+        "lifecycleState": { "type": "string", "enum": ["DISCOVERED", "RESEARCHING", "OWNERSHIP_UNVERIFIED", "AUTHORIZATION_REQUIRED", "ELIGIBLE_FOR_ENROLLMENT", "ENROLLMENT_PENDING", "ENROLLED", "MONITORING", "OFFLINE", "REVOKED"], "maxLength": 32 },
+        "publicDnsRecords": { "type": "array" },
+        "observedTechnologies": { "type": "array" },
+        "source": { "type": "string", "enum": ["public_dns_ct", "public_http_fingerprint", "authorized_gcp_connector", "authorized_private_connector"], "maxLength": 36 },
+        "sourceProvenance": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "confidenceScore": { "type": "number" },
+        "confidenceExplanation": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "ownershipVerified": { "type": "boolean" },
+        "deploymentAuthorized": { "type": "boolean" },
+        "enrolledAgentId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "heartbeatVerified": { "type": "boolean" },
+        "relationships": { "type": "array" },
+        "riskNotes": { "type": "array" },
+        "firstDiscoveredAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "lastSeenAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "hostname", "domain", "category", "lifecycleState", "publicDnsRecords", "observedTechnologies", "source", "sourceProvenance", "confidenceScore", "confidenceExplanation", "ownershipVerified", "deploymentAuthorized", "enrolledAgentId", "heartbeatVerified", "relationships", "riskNotes", "firstDiscoveredAt", "lastSeenAt", "createdAt", "updatedAt"]
+    },
+    "DiscoveryRun": {
+      "title": "DiscoveryRun",
+      "description": "Immutable discovery execution history record for Autonomous Discovery Engine v0.7.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeTarget": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "scopeType": { "type": "string", "enum": ["public_domain", "gcp_project", "private_connector"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["completed", "authorization_required", "failed"], "maxLength": 32 },
+        "assetsDiscovered": { "type": "integer" },
+        "assetsDeduplicated": { "type": "integer" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "scopeTarget", "scopeType", "status", "assetsDiscovered", "assetsDeduplicated", "summary", "createdAt"]
+    },
+    "AgentRegistryConfig": {
+      "title": "AgentRegistryConfig",
+      "description": "User-isolated specialist agent marketplace configuration and extensible agent registration record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["intelligence", "defense", "engineering", "governance"], "maxLength": 24 },
+        "enabled": { "type": "boolean" },
+        "tokenBudget": { "type": "integer" },
+        "timeoutMs": { "type": "integer" },
+        "toolPermissions": { "type": "array" },
+        "systemInstructions": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "isCustom": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "agentId", "name", "role", "category", "enabled", "tokenBudget", "timeoutMs", "toolPermissions", "systemInstructions", "isCustom", "createdAt", "updatedAt"]
+    },
+    "AgentMission": {
+      "title": "AgentMission",
+      "description": "User-isolated GOD Commander multi-agent mission record with execution status, budget stats, unified answer, and knowledge relationships.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "objective": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "targetScope": { "type": "string", "maxLength": 180 },
+        "authorizedScopeConfirmed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["queued", "running", "paused", "awaiting_approval", "completed", "failed", "cancelled"], "maxLength": 24 },
+        "selectedAgents": { "type": "array" },
+        "unifiedAnswer": { "type": "string", "maxLength": 4500 },
+        "executiveSummary": { "type": "string", "maxLength": 700 },
+        "verifiedFactsCount": { "type": "integer" },
+        "hypothesesCount": { "type": "integer" },
+        "contradictionsCount": { "type": "integer" },
+        "overallConfidence": { "type": "number" },
+        "estimatedTokensUsed": { "type": "integer" },
+        "elapsedMs": { "type": "integer" },
+        "stepsExecuted": { "type": "integer" },
+        "modelUsed": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "knowledgeRelationships": { "type": "array" },
+        "timelineSummary": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "objective", "targetScope", "authorizedScopeConfirmed", "status", "selectedAgents", "unifiedAnswer", "executiveSummary", "verifiedFactsCount", "hypothesesCount", "contradictionsCount", "overallConfidence", "estimatedTokensUsed", "elapsedMs", "stepsExecuted", "modelUsed", "knowledgeRelationships", "timelineSummary", "createdAt", "updatedAt"]
+    },
+    "AgentTaskOutput": {
+      "title": "AgentTaskOutput",
+      "description": "Immutable specialist agent task output with verified evidence provenance, hypotheses, contradictions, and tool logs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "missionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "agentName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "cancelled", "skipped"], "maxLength": 24 },
+        "delegatedBy": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "delegationDepth": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "estimatedTokens": { "type": "integer" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 2200 },
+        "verifiedEvidence": { "type": "array" },
+        "hypotheses": { "type": "array" },
+        "contradictions": { "type": "array" },
+        "uncertainties": { "type": "array" },
+        "recommendedNextSteps": { "type": "array" },
+        "confidenceScore": { "type": "number" },
+        "toolsUsed": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "missionId", "taskId", "agentId", "agentName", "status", "delegatedBy", "delegationDepth", "durationMs", "estimatedTokens", "summary", "verifiedEvidence", "hypotheses", "contradictions", "uncertainties", "recommendedNextSteps", "confidenceScore", "toolsUsed", "createdAt"]
+    },
+    "AgentApproval": {
+      "title": "AgentApproval",
+      "description": "User-isolated human approval record gating intrusive or scoped multi-agent actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "missionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "operationSummary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "targetScope": { "type": "string", "maxLength": 180 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "revoked"], "maxLength": 16 },
+        "riskLevel": { "type": "string", "enum": ["medium", "high"], "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "missionId", "agentId", "operationSummary", "targetScope", "status", "riskLevel", "createdAt", "updatedAt"]
+    },
+    "ExternalConnectorConfig": {
+      "title": "ExternalConnectorConfig",
+      "description": "Future external connector interface policy store (Kali Linux, ARTEX, Cloud Research Nodes) strictly guarded as NOT_CONNECTED or REVOKED until deployed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "connectorId": { "type": "string", "enum": ["kali_linux_connector", "artex_connector", "cloud_research_nodes"], "maxLength": 32 },
+        "status": { "type": "string", "enum": ["NOT_CONNECTED", "REVOKED"], "maxLength": 24 },
+        "endpointUrl": { "type": "string", "maxLength": 240 },
+        "authMode": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "scopeAllowlist": { "type": "array" },
+        "humanApprovalRequired": { "type": "boolean" },
+        "lastHealthCheckAt": { "type": "string", "maxLength": 64 },
+        "lastHealthSummary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "connectorId", "status", "endpointUrl", "authMode", "scopeAllowlist", "humanApprovalRequired", "lastHealthCheckAt", "lastHealthSummary", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -382,6 +568,38 @@
     "/users/{userId}/sentinelHeartbeats/{heartbeatId}": {
       "schema": { "$ref": "#/entities/SentinelHeartbeat" },
       "description": "User-isolated real-time Sentinel server health heartbeat pings streamed to the 5-minute pulse chart."
+    },
+    "/kaggle_runs/{runId}": {
+      "schema": { "$ref": "#/entities/KaggleRun" },
+      "description": "Owner-isolated Kaggle ML experiment reports with dataset provenance, results, timestamps, and model metrics."
+    },
+    "/users/{userId}/discoveredAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/DiscoveredAsset" },
+      "description": "User-isolated Autonomous Discovery Engine v0.7 asset inventory and Sentinel enrollment lifecycle."
+    },
+    "/users/{userId}/discoveryRuns/{runId}": {
+      "schema": { "$ref": "#/entities/DiscoveryRun" },
+      "description": "User-isolated Autonomous Discovery Engine v0.7 execution history log."
+    },
+    "/users/{userId}/agentConfigs/{agentId}": {
+      "schema": { "$ref": "#/entities/AgentRegistryConfig" },
+      "description": "User-isolated Agent Marketplace enablement, budgets, and custom specialist registrations."
+    },
+    "/users/{userId}/agentMissions/{missionId}": {
+      "schema": { "$ref": "#/entities/AgentMission" },
+      "description": "User-isolated GOD Commander multi-agent missions, unified answers, timelines, and knowledge relationships."
+    },
+    "/users/{userId}/agentOutputs/{outputId}": {
+      "schema": { "$ref": "#/entities/AgentTaskOutput" },
+      "description": "User-isolated immutable specialist outputs, verified evidence provenance, and hypotheses."
+    },
+    "/users/{userId}/agentApprovals/{approvalId}": {
+      "schema": { "$ref": "#/entities/AgentApproval" },
+      "description": "User-isolated human approval records for intrusive or scoped multi-agent operations."
+    },
+    "/users/{userId}/externalConnectors/{connectorId}": {
+      "schema": { "$ref": "#/entities/ExternalConnectorConfig" },
+      "description": "User-isolated future external connector policies (Kali Linux, ARTEX, Cloud Research Nodes)."
     }
   }
 }

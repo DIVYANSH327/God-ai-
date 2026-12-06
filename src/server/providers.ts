@@ -15,6 +15,7 @@ export interface StreamCompletionInput {
   history: ChatTurnInput[];
   classifiedIntent: IntentCategory;
   agentModuleNote: string;
+  signal?: AbortSignal;
 }
 
 export interface IntelligenceProviderAdapter {
@@ -26,6 +27,49 @@ export interface IntelligenceProviderAdapter {
 }
 
 let cachedGenAiClient: GoogleGenAI | null = null;
+
+function redactSensitiveTokens(message: string): string {
+  return message
+    .replace(/\bAIza[0-9A-Za-z\-_]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/=]{12,}\b/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/\bsk-[A-Za-z0-9]{12,}\b/g, '[REDACTED_KEY]');
+}
+
+export function formatUpstreamGeminiError(err: unknown, modelName = GOD_CORE_MODEL): string {
+  const raw = redactSensitiveTokens(err instanceof Error ? err.message : String(err));
+  const lower = raw.toLowerCase();
+
+  if (raw.includes('GEMINI_API_KEY is not configured')) {
+    return raw;
+  }
+  if (
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    /\b(401|403)\b/.test(raw) ||
+    lower.includes('unauthenticated')
+  ) {
+    return 'Gemini API authentication error. Please verify your server-side GEMINI_API_KEY configuration.';
+  }
+  if (
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    /\b429\b/.test(raw) ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  ) {
+    return 'Gemini API rate limit or quota reached. Wait briefly or check your Gemini quota before retrying.';
+  }
+  if (raw.includes('NOT_FOUND') || /\b404\b/.test(raw)) {
+    return `Requested Gemini model (${modelName}) was not found or is unavailable on the upstream API.`;
+  }
+  if (
+    (err instanceof Error && err.name === 'AbortError') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  ) {
+    return raw || 'Upstream Gemini request timed out before completing the response.';
+  }
+  return raw || 'Unexpected error communicating with GOD Core Gemini service.';
+}
 
 function getServerGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -60,6 +104,10 @@ export class GeminiCloudProviderAdapter implements IntelligenceProviderAdapter {
   public async *streamCompletion(
     input: StreamCompletionInput
   ): AsyncGenerator<string, void, unknown> {
+    if (input.signal?.aborted) {
+      return;
+    }
+
     const ai = getServerGeminiClient();
 
     const contents: Content[] = [];
@@ -87,15 +135,47 @@ CURRENT REQUEST ROUTING METADATA:
       contents,
       config: {
         systemInstruction: contextualInstruction,
+        abortSignal: input.signal,
       },
     });
 
+    let emittedAnyText = false;
+    let lastFinishReason: string | undefined;
+    let blockReason: string | undefined;
+
     for await (const chunk of stream) {
+      if (input.signal?.aborted) {
+        return;
+      }
       const c = chunk as GenerateContentResponse;
+      if (c.promptFeedback?.blockReason) {
+        blockReason = String(c.promptFeedback.blockReason);
+      }
+      const candidateFinish = c.candidates?.[0]?.finishReason;
+      if (candidateFinish) {
+        lastFinishReason = String(candidateFinish);
+      }
       const delta = c.text;
-      if (delta) {
+      if (typeof delta === 'string' && delta.length > 0) {
+        if (delta.trim().length > 0) {
+          emittedAnyText = true;
+        }
         yield delta;
       }
+    }
+
+    if (!emittedAnyText && !input.signal?.aborted) {
+      const reasons = [
+        blockReason ? `blockReason=${blockReason}` : null,
+        lastFinishReason ? `finishReason=${lastFinishReason}` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      throw new Error(
+        reasons
+          ? `Upstream Gemini completed without generating response text (${reasons}).`
+          : 'Upstream Gemini completed without returning any response text.'
+      );
     }
   }
 }

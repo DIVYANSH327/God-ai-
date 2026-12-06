@@ -15,8 +15,8 @@
   body,
   #root {
     min-height: 100%;
-    background-color: #090b10;
-    color: #e6eaf2;
+    background-color: #06090f;
+    color: #eaf0f8;
     font-family: var(--font-sans);
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
@@ -28,6 +28,11 @@
   h4 {
     font-family: var(--font-display);
     text-wrap: balance;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.22) transparent;
   }
 }
 
