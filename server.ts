@@ -59,6 +59,10 @@ import {
 } from './src/server/quantumShieldCrypto.ts';
 import { resolvePostgresTlsConfig } from './src/db/postgresConfig.ts';
 import { createEmergencyStopGuard } from './src/db/securityPolicyRepository.ts';
+import {
+  registerGracefulShutdown,
+  resolveBindConfig,
+} from './src/server/localRuntime.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -161,7 +165,12 @@ async function startServer() {
   await initializeQuantumShieldAsync();
 
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const {
+    host: BIND_HOST,
+    port: PORT,
+    isManagedContainer,
+    isPublicExposure,
+  } = resolveBindConfig(process.env);
 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -205,6 +214,33 @@ async function startServer() {
     '/api/godx-llm',
     createGodxLlmRouter({ requireVerifiedUser: requireVerifiedFirebaseUser })
   );
+
+  // Read-only minimal non-sensitive health endpoint (zero secrets, emails, or KMS details)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      status: 'ready',
+      name: 'GOD-X',
+      version: GOD_CORE_VERSION,
+      uptimeSeconds: Math.floor(process.uptime()),
+      bindHost: BIND_HOST,
+      port: PORT,
+      geminiConfigured: geminiCloudProvider.isAvailable(),
+      modules: {
+        godCore: true,
+        godxLlm: true,
+        knowledgeRetrieval: true,
+        trainingLab: 'export-only',
+        evaluationLab: true,
+        cyberAgent: true,
+        sentinel: true,
+        quantumShield: true,
+        visionBench: true,
+        kaggleLab: true,
+        digitalCore: true,
+      },
+    });
+  });
 
   // Read-only non-sensitive runtime status endpoint
   app.get('/api/system/info', (_req: Request, res: Response) => {
@@ -428,6 +464,8 @@ async function startServer() {
     })
   );
 
+  let viteServer: { close: () => Promise<void> } | null = null;
+
   if (process.env.NODE_ENV !== 'production') {
     app.use('/api', (_req: Request, res: Response) => {
       res.status(404).json({ error: 'API endpoint not found.' });
@@ -440,6 +478,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    viteServer = vite;
     // Vite 8 middlewareMode still triggers transport.connect() to port 24678 from /@vite/client
     // even when hmr is false, causing a CSP/WebSocket error in browsers (especially Safari/iOS).
     // Serve Vite's real client exports (updateStyle, removeStyle, createHotContext, etc.) with
@@ -467,8 +506,23 @@ async function startServer() {
     mountProductionSpaFallback(app, distPath);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AI GOD (GOD-X) v${GOD_CORE_VERSION} server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = app.listen(PORT, BIND_HOST, () => {
+    console.log(
+      `AI GOD (GOD-X) v${GOD_CORE_VERSION} server listening on http://${BIND_HOST}:${PORT}`
+    );
+    if (isPublicExposure && !isManagedContainer) {
+      console.warn(
+        `[GOD-X SECURITY NOTICE] Server is bound to ${BIND_HOST}:${PORT}. Use HOST=127.0.0.1 for loopback-only local operation.`
+      );
+    }
+  });
+
+  registerGracefulShutdown(httpServer, {
+    onShutdown: async () => {
+      if (viteServer) {
+        await viteServer.close();
+      }
+    },
   });
 }
 

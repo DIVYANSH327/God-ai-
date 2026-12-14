@@ -4,17 +4,21 @@
   "version": "0.1.0",
   "description": "GOD-X — Modular AI intelligence, visual evaluation (VisionBench Pro), defensive cybersecurity (Sentinel & Quantum Shield), and dataset research platform.",
   "type": "module",
+  "bin": {
+    "godx": "./bin/godx.mjs"
+  },
   "scripts": {
+    "godx": "node bin/godx.mjs",
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "node scripts/clean.mjs",
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules",
-    "test": "npx --yes tsx --test $(find src -name '*.test.ts' | sort)",
+    "test": "node scripts/run-tests.mjs",
     "test:rules": "firebase emulators:exec --only firestore --project demo-godx-rules \"npx --yes tsx --test firestore.rules.test.ts\"",
-    "test:python": "PYTHONPATH=sentinel-agent python3 -m unittest sentinel-agent/test_sentinel_agent.py -v"
+    "test:python": "node scripts/run-python-tests.mjs"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
