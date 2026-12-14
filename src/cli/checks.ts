@@ -9,6 +9,7 @@ export interface CommandProbeResult {
   available: boolean;
   version?: string;
   command: string;
+  resolvedPath?: string;
 }
 
 export interface ModuleStatusEntry {
@@ -51,39 +52,291 @@ export function resolveTsxCliPath(projectRoot: string): string | null {
   }
 }
 
+export interface NpmCommandSpec {
+  command: string;
+  args: string[];
+  label: string;
+  resolvedPath?: string;
+}
+
+export interface ResolveNpmOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  execPath?: string;
+  existsSync?: (targetPath: string) => boolean;
+}
+
+export interface ProbeNpmOptions extends ResolveNpmOptions {
+  timeoutMs?: number;
+  spawnSyncFn?: typeof spawnSync;
+}
+
+const SEMVER_LINE_PATTERN = /^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$/;
+
+function getEnvCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  key: string
+): string | undefined {
+  if (env[key] !== undefined) return env[key];
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function splitEnvPathEntries(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform
+): string[] {
+  const rawPath = getEnvCaseInsensitive(env, 'PATH') || '';
+  const delimiter = platform === 'win32' ? ';' : ':';
+  return rawPath
+    .split(delimiter)
+    .map((entry) => entry.trim().replace(/^"+|"+$/g, ''))
+    .filter((entry) => entry.length > 0);
+}
+
+function isSafeJsScriptPath(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+  return /\.(?:c|m)?js$/i.test(trimmed);
+}
+
+function resolveWindowsComSpec(
+  env: NodeJS.ProcessEnv,
+  existsSyncFn: (targetPath: string) => boolean
+): string {
+  const comSpec = getEnvCaseInsensitive(env, 'ComSpec')?.trim();
+  if (comSpec && !/[\r\n\0]/.test(comSpec)) {
+    return comSpec;
+  }
+  const systemRoot = getEnvCaseInsensitive(env, 'SystemRoot')?.trim();
+  if (systemRoot) {
+    const defaultCmd = path.win32.join(systemRoot, 'System32', 'cmd.exe');
+    if (existsSyncFn(defaultCmd)) {
+      return defaultCmd;
+    }
+  }
+  return 'cmd.exe';
+}
+
+export function extractNpmVersionString(stdout: string, stderr: string): string | null {
+  const stdoutLines = (stdout || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  for (const line of stdoutLines) {
+    const match = line.match(SEMVER_LINE_PATTERN);
+    if (match) return match[1];
+  }
+  if (stdoutLines.length > 0) {
+    return stdoutLines[0];
+  }
+
+  const stderrLines = (stderr || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const line of stderrLines) {
+    const match = line.match(SEMVER_LINE_PATTERN);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * Resolves safe, ordered npm execution candidates without shell interpolation:
+ * - On Windows: prefers direct `node.exe <npm-cli.js>` discovered from `npm_execpath`,
+ *   PATH-ordered `npm.cmd` directories (`C:\Program Files\nodejs`, `%APPDATA%\npm`, etc.),
+ *   and Node's bundled `npm-cli.js`, falling back to `ComSpec /d /c npm.cmd` (which avoids
+ *   AutoRun scripts and Node 22 EINVAL on direct `.cmd` spawns).
+ * - On Linux/macOS: preserves direct `npm` execution with `npm_execpath` fallback.
+ */
+export function resolveNpmCandidates(
+  args: string[],
+  options?: ResolveNpmOptions
+): NpmCommandSpec[] {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
+  const execPath = options?.execPath ?? process.execPath;
+  const existsSyncFn = options?.existsSync ?? fs.existsSync;
+
+  const candidates: NpmCommandSpec[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (spec: NpmCommandSpec) => {
+    const key = `${spec.command}\0${spec.args.join('\0')}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidates.push(spec);
+  };
+
+  if (platform === 'win32') {
+    const comSpec = resolveWindowsComSpec(env, existsSyncFn);
+
+    // 1. Respect npm_execpath when invoked via npm/npx
+    const npmExecPath = getEnvCaseInsensitive(env, 'npm_execpath')?.trim();
+    if (npmExecPath && isSafeJsScriptPath(npmExecPath) && existsSyncFn(npmExecPath)) {
+      pushUnique({
+        command: execPath,
+        args: [npmExecPath, ...args],
+        label: 'npm_execpath',
+        resolvedPath: npmExecPath,
+      });
+    }
+
+    // 2. Scan Windows PATH entries in exact precedence order for npm.cmd
+    let addedComSpecNpmCmd = false;
+    for (const dir of splitEnvPathEntries(env, 'win32')) {
+      const npmCmdPath = path.win32.join(dir, 'npm.cmd');
+      if (!existsSyncFn(npmCmdPath)) {
+        continue;
+      }
+      const siblingCliJs = path.win32.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      if (existsSyncFn(siblingCliJs)) {
+        pushUnique({
+          command: execPath,
+          args: [siblingCliJs, ...args],
+          label: 'npm-cli.js (from PATH npm.cmd)',
+          resolvedPath: siblingCliJs,
+        });
+      } else if (!addedComSpecNpmCmd) {
+        addedComSpecNpmCmd = true;
+        pushUnique({
+          command: comSpec,
+          args: ['/d', '/c', 'npm.cmd', ...args],
+          label: 'npm.cmd (via ComSpec)',
+          resolvedPath: npmCmdPath,
+        });
+      }
+    }
+
+    // 3. Check npm-cli.js bundled alongside the running node.exe
+    const nodeDir = path.win32.dirname(execPath);
+    const bundledCliJs = path.win32.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (existsSyncFn(bundledCliJs)) {
+      pushUnique({
+        command: execPath,
+        args: [bundledCliJs, ...args],
+        label: 'bundled npm-cli.js',
+        resolvedPath: bundledCliJs,
+      });
+    }
+
+    // 4. Safe ComSpec /d /c npm.cmd fallback for shims (Volta, fnm, Scoop, etc.)
+    if (!addedComSpecNpmCmd) {
+      pushUnique({
+        command: comSpec,
+        args: ['/d', '/c', 'npm.cmd', ...args],
+        label: 'npm.cmd (ComSpec fallback)',
+      });
+    }
+
+    return candidates;
+  }
+
+  // Linux / macOS: preserve native `npm` resolution first
+  pushUnique({
+    command: 'npm',
+    args: [...args],
+    label: 'npm',
+  });
+
+  const npmExecPath = getEnvCaseInsensitive(env, 'npm_execpath')?.trim();
+  if (npmExecPath && isSafeJsScriptPath(npmExecPath) && existsSyncFn(npmExecPath)) {
+    pushUnique({
+      command: execPath,
+      args: [npmExecPath, ...args],
+      label: 'npm_execpath',
+      resolvedPath: npmExecPath,
+    });
+  }
+
+  return candidates;
+}
+
 export function buildNpmCommand(
   args: string[],
-  platform: NodeJS.Platform = process.platform
-): { command: string; args: string[] } {
-  if (platform === 'win32') {
-    return { command: 'cmd.exe', args: ['/c', 'npm', ...args] };
-  }
-  return { command: 'npm', args };
+  platform: NodeJS.Platform = process.platform,
+  options?: Omit<ResolveNpmOptions, 'platform'>
+): { command: string; args: string[]; resolvedPath?: string } {
+  const [primary] = resolveNpmCandidates(args, { ...options, platform });
+  return {
+    command: primary.command,
+    args: primary.args,
+    resolvedPath: primary.resolvedPath,
+  };
 }
 
 export function probeCommandVersion(
   command: string,
   args: string[],
-  cwd: string
+  cwd: string,
+  options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; spawnSyncFn?: typeof spawnSync }
 ): CommandProbeResult {
-  const res = spawnSync(command, args, {
+  const runner = options?.spawnSyncFn ?? spawnSync;
+  const res = runner(command, args, {
     cwd,
+    env: options?.env ?? process.env,
     encoding: 'utf8',
-    timeout: 4000,
+    timeout: options?.timeoutMs ?? 12000,
+    shell: false,
     windowsHide: true,
   });
   if (res.error || res.status !== 0) {
     return { available: false, command };
   }
-  const combined = `${res.stdout || ''} ${res.stderr || ''}`.trim();
+  const stdout = typeof res.stdout === 'string' ? res.stdout : '';
+  const stderr = typeof res.stderr === 'string' ? res.stderr : '';
+  const combined = `${stdout} ${stderr}`.trim();
   const firstLine = combined.split(/\r?\n/)[0]?.trim() || '';
   return { available: true, version: firstLine, command };
 }
 
-export function probeNpmVersion(projectRoot: string): CommandProbeResult {
-  const spec = buildNpmCommand(['--version']);
-  const result = probeCommandVersion(spec.command, spec.args, projectRoot);
-  return { ...result, command: 'npm' };
+export function probeNpmVersion(
+  projectRoot: string,
+  options?: ProbeNpmOptions
+): CommandProbeResult {
+  const runner = options?.spawnSyncFn ?? spawnSync;
+  const env = options?.env ?? process.env;
+  const timeoutMs = options?.timeoutMs ?? 12000;
+  const candidates = resolveNpmCandidates(['--version'], {
+    platform: options?.platform,
+    env,
+    execPath: options?.execPath,
+    existsSync: options?.existsSync,
+  });
+
+  for (const candidate of candidates) {
+    const res = runner(candidate.command, candidate.args, {
+      cwd: projectRoot,
+      env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      shell: false,
+      windowsHide: true,
+    });
+    if (res.error || res.status !== 0) {
+      continue;
+    }
+    const stdout = typeof res.stdout === 'string' ? res.stdout : '';
+    const stderr = typeof res.stderr === 'string' ? res.stderr : '';
+    const version = extractNpmVersionString(stdout, stderr);
+    if (version) {
+      return {
+        available: true,
+        version,
+        command: 'npm',
+        resolvedPath: candidate.resolvedPath,
+      };
+    }
+  }
+
+  return { available: false, command: 'npm' };
 }
 
 export function probePython3Version(projectRoot: string): CommandProbeResult {
@@ -395,7 +648,7 @@ export async function runDoctorDiagnostics(
   }
 
   // 3. npm
-  const npmProbe = probeNpmVersion(projectRoot);
+  const npmProbe = probeNpmVersion(projectRoot, { env });
   checks.push(
     npmProbe.available
       ? { name: 'npm CLI', status: 'pass', detail: `v${npmProbe.version}` }

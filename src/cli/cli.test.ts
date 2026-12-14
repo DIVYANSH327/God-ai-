@@ -12,6 +12,7 @@ import {
   openDashboardInBrowser,
   validateSafeLocalBrowserUrl,
 } from './browser';
+import { buildNpmCommand, probeNpmVersion, resolveNpmCandidates } from './checks';
 import { executeCli, parseCliArgs } from './commands';
 import { redactSecrets } from './redact';
 import { resolveRuntimeDir } from './runtimeState';
@@ -92,6 +93,103 @@ test('browser launcher builds safe OS commands for Windows 10/11, macOS, and Lin
   const skipped = await openDashboardInBrowser('http://127.0.0.1:3000', { noBrowser: true });
   assert.equal(skipped.opened, false);
   assert.ok(skipped.skippedReason?.includes('--no-browser'));
+});
+
+test('Windows npm detection resolves PATH-ordered npm.cmd and sibling npm-cli.js safely without shell injection', () => {
+  const existing = new Set([
+    'C:\\Users\\user\\AppData\\Roaming\\npm\\npm.cmd',
+    'C:\\Users\\user\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js',
+    'C:\\Program Files\\nodejs\\npm.cmd',
+    'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js',
+  ]);
+  const winEnv: NodeJS.ProcessEnv = {
+    Path: '"C:\\Users\\user\\AppData\\Roaming\\npm";"C:\\Program Files\\nodejs"',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+  };
+
+  const candidates = resolveNpmCandidates(['--version'], {
+    platform: 'win32',
+    env: winEnv,
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    existsSync: (p) => existing.has(p),
+  });
+
+  assert.equal(candidates[0].command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.deepEqual(candidates[0].args, [
+    'C:\\Users\\user\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js',
+    '--version',
+  ]);
+  assert.equal(candidates[1].command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.deepEqual(candidates[1].args, [
+    'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js',
+    '--version',
+  ]);
+
+  let invokedShellOption: unknown = null;
+  const probe = probeNpmVersion(PROJECT_ROOT, {
+    platform: 'win32',
+    env: winEnv,
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    existsSync: (p) => existing.has(p),
+    spawnSyncFn: ((command: string, args: readonly string[], opts?: { shell?: unknown }) => {
+      invokedShellOption = opts?.shell;
+      assert.equal(command, 'C:\\Program Files\\nodejs\\node.exe');
+      assert.equal(args[0], 'C:\\Users\\user\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js');
+      assert.equal(args[1], '--version');
+      return { status: 0, stdout: '11.3.0\r\n', stderr: '' } as ReturnType<typeof spawnSync>;
+    }) as unknown as typeof spawnSync,
+  });
+
+  assert.equal(invokedShellOption, false);
+  assert.equal(probe.available, true);
+  assert.equal(probe.version, '11.3.0');
+  assert.equal(probe.command, 'npm');
+});
+
+test('Windows npm detection falls back safely to ComSpec /d /c npm.cmd for shim installs and reports missing npm accurately', () => {
+  const shimOnly = new Set(['C:\\Users\\user\\scoop\\shims\\npm.cmd']);
+  const winEnv: NodeJS.ProcessEnv = {
+    PATH: 'C:\\Users\\user\\scoop\\shims',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+  };
+
+  const shimProbe = probeNpmVersion(PROJECT_ROOT, {
+    platform: 'win32',
+    env: winEnv,
+    execPath: 'C:\\CustomNode\\node.exe',
+    existsSync: (p) => shimOnly.has(p),
+    spawnSyncFn: ((command: string, args: readonly string[], opts?: { shell?: unknown }) => {
+      assert.equal(opts?.shell, false);
+      assert.equal(command, 'C:\\Windows\\System32\\cmd.exe');
+      assert.deepEqual(args, ['/d', '/c', 'npm.cmd', '--version']);
+      return { status: 0, stdout: '11.3.0\n', stderr: '' } as ReturnType<typeof spawnSync>;
+    }) as unknown as typeof spawnSync,
+  });
+  assert.equal(shimProbe.available, true);
+  assert.equal(shimProbe.version, '11.3.0');
+
+  // Missing npm on Windows -> available: false
+  const missingProbe = probeNpmVersion(PROJECT_ROOT, {
+    platform: 'win32',
+    env: { PATH: 'C:\\EmptyDir', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    execPath: 'C:\\NoNpmNode\\node.exe',
+    existsSync: () => false,
+    spawnSyncFn: (() => ({
+      status: 1,
+      stdout: '',
+      stderr: "'npm.cmd' is not recognized as an internal or external command",
+    })) as unknown as typeof spawnSync,
+  });
+  assert.equal(missingProbe.available, false);
+  assert.equal(missingProbe.command, 'npm');
+
+  // Preserve Linux / macOS direct `npm` invocation
+  const linuxCmd = buildNpmCommand(['--version'], 'linux', {
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    existsSync: () => false,
+  });
+  assert.equal(linuxCmd.command, 'npm');
+  assert.deepEqual(linuxCmd.args, ['--version']);
 });
 
 test('CLI argument parser handles flags, values, and rejects unknown options', () => {

@@ -260,7 +260,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
 
     // Step 2: Node.js & npm Environment
     await runner.runStep('Node.js & npm Environment', () => {
-      const npmProbe = probeNpmVersion(options.projectRoot);
+      const npmProbe = probeNpmVersion(options.projectRoot, { env });
       if (!npmProbe.available) {
         throw new Error('npm CLI not found on PATH.');
       }
@@ -662,7 +662,7 @@ export async function runNpmLifecycleTask(
 ): Promise<number> {
   const caps = detectTerminalCapabilities(writer, env);
   const s = createStyler(caps.useColor);
-  const spec = buildNpmCommand(npmArgs);
+  const spec = buildNpmCommand(npmArgs, process.platform, { env });
   const started = Date.now();
 
   writer.write(`  ${s.cyan('[i]')} ${taskLabel} (\`npm ${npmArgs.join(' ')}\`)...\n`);

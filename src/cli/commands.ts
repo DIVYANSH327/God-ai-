@@ -297,7 +297,7 @@ export async function executeCli(argv: string[], ctx: CliExecutionContext): Prom
 
     case 'version': {
       const meta = readPackageMeta(ctx.projectRoot);
-      const npmProbe = probeNpmVersion(ctx.projectRoot);
+      const npmProbe = probeNpmVersion(ctx.projectRoot, { env });
       const payload = {
         name: meta.name,
         version: meta.version,

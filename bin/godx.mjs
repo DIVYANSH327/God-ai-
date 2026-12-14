@@ -33,8 +33,24 @@ const tsxCli = resolveTsxCliPath();
 // Bootstrap fallback: allow `godx install` to work cleanly even before node_modules exists
 if (!tsxCli) {
   if (args[0]?.toLowerCase() === 'install') {
-    const cmd = process.platform === 'win32' ? 'cmd.exe' : 'npm';
-    const cmdArgs = process.platform === 'win32' ? ['/c', 'npm', 'install'] : ['install'];
+    let cmd = 'npm';
+    let cmdArgs = ['install'];
+    if (process.platform === 'win32') {
+      const bundledNpmCli = path.join(
+        path.dirname(process.execPath),
+        'node_modules',
+        'npm',
+        'bin',
+        'npm-cli.js'
+      );
+      if (fs.existsSync(bundledNpmCli)) {
+        cmd = process.execPath;
+        cmdArgs = [bundledNpmCli, 'install'];
+      } else {
+        cmd = process.env.ComSpec || 'cmd.exe';
+        cmdArgs = ['/d', '/c', 'npm.cmd', 'install'];
+      }
+    }
     const res = spawnSync(cmd, cmdArgs, {
       cwd: projectRoot,
       stdio: 'inherit',
