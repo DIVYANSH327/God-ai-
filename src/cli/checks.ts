@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { resolveBindConfig, resolveDefaultArtexDir } from '../server/localRuntime';
 import { isTcpPortOpen, type HealthProbePayload } from './runtimeState';
@@ -50,6 +51,21 @@ export function resolveTsxCliPath(projectRoot: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolves tsx's direct ESM loader (`dist/loader.mjs`) so Node 20+ can run `server.ts`
+ * in a single process via `node --import <fileUrl> server.ts` without spawning a nested
+ * `tsx` CLI wrapper process or Windows named-pipe IPC server.
+ */
+export function resolveTsxLoaderPath(projectRoot: string): string | null {
+  const loaderPath = path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+  return fs.existsSync(loaderPath) ? loaderPath : null;
+}
+
+export function resolveTsxLoaderUrl(projectRoot: string): string | null {
+  const loaderPath = resolveTsxLoaderPath(projectRoot);
+  return loaderPath ? pathToFileURL(loaderPath).href : null;
 }
 
 export interface NpmCommandSpec {
@@ -449,6 +465,7 @@ export function checkRequiredDependencies(projectRoot: string): {
   ok: boolean;
   missing: string[];
   tsxCliPath: string | null;
+  tsxLoaderUrl: string | null;
 } {
   const requiredPackages = ['express', 'vite', 'react', 'tsx', '@google/genai', 'dotenv'];
   const missing: string[] = [];
@@ -461,7 +478,8 @@ export function checkRequiredDependencies(projectRoot: string): {
   }
 
   const tsxCliPath = resolveTsxCliPath(projectRoot);
-  if (!tsxCliPath && !missing.includes('tsx')) {
+  const tsxLoaderUrl = resolveTsxLoaderUrl(projectRoot);
+  if (!tsxCliPath && !tsxLoaderUrl && !missing.includes('tsx')) {
     missing.push('tsx');
   }
 
@@ -469,6 +487,7 @@ export function checkRequiredDependencies(projectRoot: string): {
     ok: missing.length === 0,
     missing,
     tsxCliPath,
+    tsxLoaderUrl,
   };
 }
 
@@ -631,19 +650,28 @@ export async function runDoctorDiagnostics(
   });
 
   // 2. Node.js version
-  const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] || '0', 10);
-  if (nodeMajor >= 20) {
+  const nodeVersion = process.versions.node;
+  const nodeMajor = Number.parseInt(nodeVersion.split('.')[0] || '0', 10);
+  const isPrereleaseNode = /-(?:alpha|beta|nightly|rc|pre)/i.test(nodeVersion);
+  if (nodeMajor < 20) {
     checks.push({
       name: 'Node.js Runtime',
-      status: 'pass',
-      detail: `v${process.versions.node} (meets >= 20 requirement)`,
+      status: 'fail',
+      detail: `v${nodeVersion} is below Node.js 20`,
+      remediation: 'Install Node.js 22 LTS from https://nodejs.org/',
+    });
+  } else if (isPrereleaseNode) {
+    checks.push({
+      name: 'Node.js Runtime',
+      status: 'warn',
+      detail: `v${nodeVersion} (prerelease build detected; Node.js 22 LTS recommended for Windows stability)`,
+      remediation: 'If native modules or loaders behave unpredictably, switch to Node.js 22 LTS.',
     });
   } else {
     checks.push({
       name: 'Node.js Runtime',
-      status: 'fail',
-      detail: `v${process.versions.node} is below Node.js 20`,
-      remediation: 'Install Node.js 22 LTS from https://nodejs.org/',
+      status: 'pass',
+      detail: `v${nodeVersion} (meets >= 20 requirement)`,
     });
   }
 

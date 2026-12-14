@@ -16,7 +16,15 @@ import { buildNpmCommand, probeNpmVersion, resolveNpmCandidates } from './checks
 import { executeCli, parseCliArgs } from './commands';
 import { redactSecrets } from './redact';
 import { resolveRuntimeDir } from './runtimeState';
-import { startGodxServer, stopGodxServer } from './serverControl';
+import {
+  buildChildServerEnv,
+  buildServerSpawnSpec,
+  DEFAULT_HEALTH_TIMEOUT_MS,
+  readRedactedLogTail,
+  resolveHealthTimeoutMs,
+  startGodxServer,
+  stopGodxServer,
+} from './serverControl';
 import { formatElapsed, renderProgressBar, StepRunner } from './ui';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -575,5 +583,149 @@ test('bin/godx.mjs executable wrapper runs `version` and foreground `start` + Ct
     assert.ok(output.includes('GOD-X server stopped cleanly.'));
   } finally {
     fs.rmSync(tmpRuntime, { recursive: true, force: true });
+  }
+});
+
+test('Windows server spawn spec prefers single-process --import tsx loader and preserves Windows env + DISABLE_HMR', () => {
+  const direct = buildServerSpawnSpec({
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    tsxLoaderUrl: 'file:///C:/GOD-X/node_modules/tsx/dist/loader.mjs',
+    tsxCliPath: 'C:\\GOD-X\\node_modules\\tsx\\dist\\cli.mjs',
+    serverEntry: 'C:\\GOD-X\\server.ts',
+  });
+  assert.equal(direct.mode, 'direct-loader');
+  assert.equal(direct.command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.deepEqual(direct.args, [
+    '--import',
+    'file:///C:/GOD-X/node_modules/tsx/dist/loader.mjs',
+    'C:\\GOD-X\\server.ts',
+  ]);
+
+  const fallback = buildServerSpawnSpec({
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    tsxLoaderUrl: null,
+    tsxCliPath: 'C:\\GOD-X\\node_modules\\tsx\\dist\\cli.mjs',
+    serverEntry: 'C:\\GOD-X\\server.ts',
+  });
+  assert.equal(fallback.mode, 'tsx-cli-fallback');
+  assert.deepEqual(fallback.args, ['C:\\GOD-X\\node_modules\\tsx\\dist\\cli.mjs', 'C:\\GOD-X\\server.ts']);
+
+  const childEnv = buildChildServerEnv(
+    {
+      Path: 'C:\\Program Files\\nodejs',
+      SystemRoot: 'C:\\Windows',
+      ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+      LOCALAPPDATA: 'C:\\Users\\user\\AppData\\Local',
+      K_SERVICE: 'cloud-run-should-strip',
+    },
+    '127.0.0.1',
+    3000
+  );
+  assert.equal(childEnv.HOST, '127.0.0.1');
+  assert.equal(childEnv.PORT, '3000');
+  assert.equal(childEnv.DISABLE_HMR, 'true');
+  assert.equal(childEnv.K_SERVICE, undefined);
+  assert.equal(childEnv.SystemRoot, 'C:\\Windows');
+  assert.equal(childEnv.LOCALAPPDATA, 'C:\\Users\\user\\AppData\\Local');
+
+  assert.equal(resolveHealthTimeoutMs(undefined, {}), DEFAULT_HEALTH_TIMEOUT_MS);
+  assert.equal(resolveHealthTimeoutMs(undefined, { GOD_HEALTH_TIMEOUT_MS: '60000' }), 60000);
+});
+
+test('godx start captures early server crash stderr, exit code, and redacted logs durably without hanging', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'godx-cli-crash-'));
+  const crashEntry = path.join(tmpDir, 'crash-server.ts');
+  fs.writeFileSync(
+    crashEntry,
+    [
+      'console.log("BOOT_STEP_1_REACHED");',
+      'console.error("FATAL_BOOT_ERR GEMINI_API_KEY=AIzaSyCrashSecret123456789012345");',
+      'console.error(new Error("Synthetic startup crash").stack);',
+      'process.exit(42);',
+    ].join('\n'),
+    'utf8'
+  );
+  const port = await getFreeLoopbackPort();
+  const out = createBufferWriter();
+  const startedAt = Date.now();
+
+  try {
+    const res = await startGodxServer({
+      projectRoot: PROJECT_ROOT,
+      host: '127.0.0.1',
+      port,
+      noBrowser: true,
+      detach: false,
+      healthTimeoutMs: 15000,
+      serverEntry: crashEntry,
+      env: { ...process.env, GOD_RUNTIME_DIR: tmpDir, NO_COLOR: '1' },
+      writer: out.writer,
+    });
+
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(res.exitCode, 1);
+    assert.ok(elapsedMs < 10000, `Expected fast fail on premature exit, took ${elapsedMs}ms`);
+    assert.equal(out.getOutput().includes('GOD-X IS READY'), false);
+    assert.ok(res.error?.includes('code=42'), `Expected exit code 42 in error: ${res.error}`);
+
+    // Verify godx-server.log is NOT empty and contains startup header, redacted stderr, and exit code
+    assert.ok(res.logFile && fs.existsSync(res.logFile));
+    const logContent = fs.readFileSync(res.logFile!, 'utf8');
+    assert.ok(logContent.includes('GOD-X Server Launch'));
+    assert.ok(logContent.includes('BOOT_STEP_1_REACHED'));
+    assert.ok(logContent.includes('Synthetic startup crash'));
+    assert.ok(logContent.includes('code=42'));
+    assert.equal(logContent.includes('AIzaSyCrashSecret123456789012345'), false);
+    assert.ok(logContent.includes('[REDACTED]'));
+
+    const tail = readRedactedLogTail(res.logFile!, 20);
+    assert.ok(tail.length >= 4);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('godx start persists logs, reports exact socket error (not opaque fetch failed), and cleans up on health timeout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'godx-cli-timeout-'));
+  const hangEntry = path.join(tmpDir, 'hang-server.ts');
+  fs.writeFileSync(
+    hangEntry,
+    [
+      'console.log("HANGING_WITHOUT_LISTENING");',
+      'setInterval(() => {}, 1000);',
+    ].join('\n'),
+    'utf8'
+  );
+  const port = await getFreeLoopbackPort();
+  const out = createBufferWriter();
+
+  try {
+    const res = await startGodxServer({
+      projectRoot: PROJECT_ROOT,
+      host: '127.0.0.1',
+      port,
+      noBrowser: true,
+      detach: false,
+      healthTimeoutMs: 1200,
+      serverEntry: hangEntry,
+      env: { ...process.env, GOD_RUNTIME_DIR: tmpDir, NO_COLOR: '1' },
+      writer: out.writer,
+    });
+
+    assert.equal(res.exitCode, 1);
+    assert.equal(out.getOutput().includes('GOD-X IS READY'), false);
+    assert.ok(
+      res.error?.includes('ECONNREFUSED') || res.error?.includes('timed out'),
+      `Expected explicit socket/timeout error, got: ${res.error}`
+    );
+    assert.equal(res.error?.includes('fetch failed'), false);
+
+    assert.ok(res.logFile && fs.existsSync(res.logFile));
+    const logContent = fs.readFileSync(res.logFile!, 'utf8');
+    assert.ok(logContent.includes('GOD-X Server Launch'));
+    assert.ok(logContent.includes('HANGING_WITHOUT_LISTENING'));
+    assert.ok(logContent.includes('Startup health check failed'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

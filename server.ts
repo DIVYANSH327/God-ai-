@@ -153,6 +153,8 @@ const enforceGriEmergencyStop = createEmergencyStopGuard({
 });
 
 async function startServer() {
+  console.log(`[GOD-X] Booting server (node=${process.version}, platform=${process.platform}, env=${process.env.NODE_ENV || 'development'})...`);
+
   // Phase 2 Fail-Closed PostgreSQL TLS Check: validate TLS policy before booting if Postgres is configured
   if (process.env.SQL_HOST?.trim()) {
     resolvePostgresTlsConfig(process.env);
@@ -163,6 +165,7 @@ async function startServer() {
   // configuring routes or binding the HTTP socket. If NODE_ENV=production and
   // GOD_KMS_KEY_RESOURCE or durable shared storage is missing/unreachable, abort startup.
   await initializeQuantumShieldAsync();
+  console.log('[GOD-X] Security state store & Quantum Shield initialized.');
 
   const app = express();
   const {
@@ -517,6 +520,14 @@ async function startServer() {
     }
   });
 
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(
+      `[GOD-X HTTP SERVER ERROR] Failed to bind http://${BIND_HOST}:${PORT} (${err.code || 'UNKNOWN'}):`,
+      err.stack || err.message
+    );
+    process.exit(1);
+  });
+
   registerGracefulShutdown(httpServer, {
     onShutdown: async () => {
       if (viteServer) {
@@ -526,10 +537,21 @@ async function startServer() {
   });
 }
 
+process.on('uncaughtException', (err) => {
+  console.error('[GOD-X UNCAUGHT EXCEPTION]', err?.stack || String(err));
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  const detail = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  console.error('[GOD-X UNHANDLED REJECTION]', detail);
+  process.exit(1);
+});
+
 startServer().catch((err) => {
   console.error(
     '[GOD-X FATAL STARTUP ERROR] Refusing to start HTTP server:',
-    err instanceof Error ? err.message : String(err)
+    err instanceof Error ? err.stack || err.message : String(err)
   );
   process.exit(1);
 });

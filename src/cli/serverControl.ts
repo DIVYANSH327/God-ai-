@@ -47,6 +47,7 @@ export interface StartServerOptions {
   noBrowser?: boolean;
   detach?: boolean;
   healthTimeoutMs?: number;
+  serverEntry?: string;
   env?: NodeJS.ProcessEnv;
   writer?: OutputWriter;
   openBrowserFn?: typeof openDashboardInBrowser;
@@ -59,7 +60,63 @@ export interface StartServerResult {
   alreadyRunning?: boolean;
   browser?: BrowserOpenResult;
   health?: HealthProbeResult;
+  logFile?: string;
   error?: string;
+}
+
+export interface ServerSpawnSpec {
+  command: string;
+  args: string[];
+  mode: 'direct-loader' | 'tsx-cli-fallback';
+}
+
+export const DEFAULT_HEALTH_TIMEOUT_MS = 45_000;
+
+export function resolveHealthTimeoutMs(
+  explicitTimeoutMs?: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  if (typeof explicitTimeoutMs === 'number' && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return Math.round(explicitTimeoutMs);
+  }
+  const envRaw = env.GOD_HEALTH_TIMEOUT_MS?.trim();
+  if (envRaw && /^\d+$/.test(envRaw)) {
+    const parsed = Number.parseInt(envRaw, 10);
+    if (parsed >= 1000 && parsed <= 300_000) {
+      return parsed;
+    }
+  }
+  return DEFAULT_HEALTH_TIMEOUT_MS;
+}
+
+/**
+ * Builds the child server spawn command:
+ * - Prefers single-process `node --import <tsx/dist/loader.mjs> <serverEntry>` so Windows
+ *   avoids nested `tsx` CLI wrapper processes, named-pipe IPC (`\\.\pipe\tsx-*`), and PID drift.
+ * - Falls back to `node <tsx/dist/cli.mjs> <serverEntry>` only if `loader.mjs` is absent.
+ */
+export function buildServerSpawnSpec(options: {
+  execPath?: string;
+  tsxLoaderUrl: string | null;
+  tsxCliPath: string | null;
+  serverEntry: string;
+}): ServerSpawnSpec {
+  const command = options.execPath ?? process.execPath;
+  if (options.tsxLoaderUrl) {
+    return {
+      command,
+      args: ['--import', options.tsxLoaderUrl, options.serverEntry],
+      mode: 'direct-loader',
+    };
+  }
+  if (options.tsxCliPath) {
+    return {
+      command,
+      args: [options.tsxCliPath, options.serverEntry],
+      mode: 'tsx-cli-fallback',
+    };
+  }
+  throw new Error('Neither tsx ESM loader nor tsx CLI was found in node_modules. Run `godx install`.');
 }
 
 function sleep(ms: number): Promise<void> {
@@ -80,15 +137,33 @@ function rotateLogIfOversized(logFile: string, maxBytes = 5 * 1024 * 1024): void
   }
 }
 
+/**
+ * Synchronously appends redacted text to the GOD-X runtime log file so crash stack traces,
+ * stderr output, and exit metadata are persisted durably on Windows even if the CLI exits immediately.
+ */
+export function appendRuntimeLog(logFile: string, text: string): void {
+  if (!text) return;
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.appendFileSync(logFile, redactSecrets(text), 'utf8');
+  } catch {
+    // Non-fatal filesystem write error; callers also keep an in-memory fallback tail
+  }
+}
+
 export function readRedactedLogTail(logFile: string, maxLines = 80): string[] {
   if (!fs.existsSync(logFile)) return [];
   const raw = fs.readFileSync(logFile, 'utf8');
   const lines = raw.split(/\r?\n/);
+  // Trim trailing empty element from final newline so `godx logs` counts real lines accurately
+  while (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
   const tail = lines.slice(-Math.max(1, maxLines));
   return tail.map((line) => redactSecrets(line));
 }
 
-function buildChildServerEnv(
+export function buildChildServerEnv(
   baseEnv: NodeJS.ProcessEnv,
   host: string,
   port: number
@@ -102,13 +177,25 @@ function buildChildServerEnv(
   delete childEnv.GOOGLE_CLOUD_WORKSTATIONS;
   childEnv.HOST = host;
   childEnv.PORT = String(port);
+  // Server middlewareMode already disables HMR; setting DISABLE_HMR=true prevents Vite 8
+  // from opening a spurious port 24678 WebSocket server or triggering Windows Firewall prompts.
+  if (!childEnv.DISABLE_HMR) {
+    childEnv.DISABLE_HMR = 'true';
+  }
   return childEnv;
+}
+
+interface ChildLifecycleInfo {
+  exited: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  spawnError?: string;
 }
 
 async function waitForServerHealth(
   url: string,
   childPid: number,
-  getExitInfo: () => { exited: boolean; code: number | null; signal: NodeJS.Signals | null },
+  getExitInfo: () => ChildLifecycleInfo,
   timeoutMs: number
 ): Promise<HealthProbeResult> {
   const deadline = Date.now() + timeoutMs;
@@ -117,11 +204,20 @@ async function waitForServerHealth(
     reachable: false,
     statusCode: null,
     latencyMs: 0,
-    error: 'Health check did not complete before timeout.',
+    error: `Health check timed out after ${timeoutMs}ms (${url}/api/health).`,
   };
 
   while (Date.now() < deadline) {
     const exitInfo = getExitInfo();
+    if (exitInfo.spawnError) {
+      return {
+        healthy: false,
+        reachable: false,
+        statusCode: null,
+        latencyMs: 0,
+        error: `GOD-X server failed to spawn: ${exitInfo.spawnError}`,
+      };
+    }
     if (exitInfo.exited) {
       return {
         healthy: false,
@@ -151,7 +247,10 @@ async function waitForServerHealth(
     await sleep(300);
   }
 
-  return lastResult;
+  return {
+    ...lastResult,
+    error: `Health check timed out after ${formatElapsed(timeoutMs)} (last error: ${lastResult.error || 'unreachable'})`,
+  };
 }
 
 export async function terminateProcessSafely(pid: number, timeoutMs = 5000): Promise<boolean> {
@@ -270,7 +369,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
     // Step 3: Dependencies
     const deps = await runner.runStep('Dependencies', () => {
       const result = checkRequiredDependencies(options.projectRoot);
-      if (!result.ok || !result.tsxCliPath) {
+      if (!result.ok || (!result.tsxLoaderUrl && !result.tsxCliPath)) {
         throw new Error(
           `Missing dependencies (${result.missing.join(', ')}). Run \`godx install\` first.`
         );
@@ -370,20 +469,48 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
     ensureRuntimeDir(runtimeDir);
     rotateLogIfOversized(logFile);
     const childEnv = buildChildServerEnv(env, targetHost, targetPort);
-    const tsxCli = deps.tsxCliPath!;
-    const exitInfo: { exited: boolean; code: number | null; signal: NodeJS.Signals | null } = {
+    const serverEntry = options.serverEntry ?? path.join(options.projectRoot, 'server.ts');
+    const spawnSpec = buildServerSpawnSpec({
+      execPath: process.execPath,
+      tsxLoaderUrl: deps.tsxLoaderUrl,
+      tsxCliPath: deps.tsxCliPath,
+      serverEntry,
+    });
+    const exitInfo: ChildLifecycleInfo = {
       exited: false,
       code: null,
       signal: null,
     };
+    const capturedLines: string[] = [];
+    const recordCapturedOutput = (text: string) => {
+      const redacted = redactSecrets(text);
+      appendRuntimeLog(logFile, redacted);
+      for (const line of redacted.split(/\r?\n/)) {
+        const trimmed = line.trimEnd();
+        if (trimmed) {
+          capturedLines.push(trimmed);
+          if (capturedLines.length > 40) capturedLines.shift();
+        }
+      }
+    };
+
+    appendRuntimeLog(
+      logFile,
+      [
+        `\n--- [${new Date().toISOString()}] GOD-X Server Launch ---`,
+        `[GOD-X CLI] Mode=${options.detach ? 'detached' : 'foreground'} Loader=${spawnSpec.mode} Node=${process.version} Platform=${process.platform}/${process.arch}`,
+        `[GOD-X CLI] Bind=http://${targetHost}:${targetPort} Cwd=${options.projectRoot}`,
+        `[GOD-X CLI] Entry=${serverEntry}`,
+        '',
+      ].join('\n')
+    );
 
     let childProcess: ReturnType<typeof spawn>;
-    let logWriteStream: fs.WriteStream | null = null;
 
     if (options.detach) {
       const logFd = fs.openSync(logFile, 'a');
       childProcess = await runner.runStep('Local Server Started', () => {
-        const child = spawn(process.execPath, [tsxCli, 'server.ts'], {
+        const child = spawn(spawnSpec.command, spawnSpec.args, {
           cwd: options.projectRoot,
           env: childEnv,
           detached: true,
@@ -392,20 +519,33 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
           windowsHide: true,
         });
         fs.closeSync(logFd);
+        child.once('error', (err) => {
+          exitInfo.spawnError = err.message;
+          appendRuntimeLog(
+            logFile,
+            `[GOD-X CLI] Spawn error: ${err.stack || err.message}\n`
+          );
+        });
         child.once('exit', (code, signal) => {
           exitInfo.exited = true;
           exitInfo.code = code;
           exitInfo.signal = signal;
+          appendRuntimeLog(
+            logFile,
+            `[GOD-X CLI] Server process exited (pid=${child.pid ?? 'unknown'}, code=${code}, signal=${signal})\n`
+          );
         });
         if (!child.pid) {
           throw new Error('Failed to spawn GOD-X server process.');
         }
-        return { value: child, detail: `Detached PID ${child.pid} on ${targetHost}:${targetPort}` };
+        return {
+          value: child,
+          detail: `Detached PID ${child.pid} on ${targetHost}:${targetPort}`,
+        };
       });
     } else {
-      logWriteStream = fs.createWriteStream(logFile, { flags: 'a' });
       childProcess = await runner.runStep('Local Server Started', () => {
-        const child = spawn(process.execPath, [tsxCli, 'server.ts'], {
+        const child = spawn(spawnSpec.command, spawnSpec.args, {
           cwd: options.projectRoot,
           env: childEnv,
           detached: false,
@@ -414,15 +554,22 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
           windowsHide: true,
         });
         child.stdout?.on('data', (chunk: Buffer) => {
-          logWriteStream?.write(redactSecrets(chunk.toString('utf8')));
+          recordCapturedOutput(chunk.toString('utf8'));
         });
         child.stderr?.on('data', (chunk: Buffer) => {
-          logWriteStream?.write(redactSecrets(chunk.toString('utf8')));
+          recordCapturedOutput(chunk.toString('utf8'));
+        });
+        child.once('error', (err) => {
+          exitInfo.spawnError = err.message;
+          recordCapturedOutput(`[GOD-X CLI] Spawn error: ${err.stack || err.message}\n`);
         });
         child.once('exit', (code, signal) => {
           exitInfo.exited = true;
           exitInfo.code = code;
           exitInfo.signal = signal;
+          recordCapturedOutput(
+            `[GOD-X CLI] Server process exited (pid=${child.pid ?? 'unknown'}, code=${code}, signal=${signal})\n`
+          );
         });
         if (!child.pid) {
           throw new Error('Failed to spawn GOD-X server process.');
@@ -434,7 +581,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
     const childPid = childProcess.pid!;
 
     // Step 8: Real HTTP Health Check (NEVER claim READY until this succeeds!)
-    const healthTimeoutMs = options.healthTimeoutMs ?? 25000;
+    const healthTimeoutMs = resolveHealthTimeoutMs(options.healthTimeoutMs, env);
     let healthResult: HealthProbeResult;
     try {
       healthResult = await runner.runStep('Health Check Passed', async () => {
@@ -453,20 +600,27 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
         };
       });
     } catch (err) {
+      const failureMsg = err instanceof Error ? err.message : String(err);
+      appendRuntimeLog(
+        logFile,
+        `[GOD-X CLI] Startup health check failed (pid=${childPid}, code=${exitInfo.code}, signal=${exitInfo.signal}): ${failureMsg}\n`
+      );
       await terminateProcessSafely(childPid, 3000);
-      logWriteStream?.end();
       clearServerState(runtimeDir);
-      const tail = readRedactedLogTail(logFile, 12).filter(Boolean);
+      const diskTail = readRedactedLogTail(logFile, 16).filter(Boolean);
+      const tail = diskTail.length > 0 ? diskTail : capturedLines.slice(-16);
       if (tail.length > 0) {
         writer.write(`\n  ${s.yellow('Recent Server Logs (redacted):')}\n`);
         for (const line of tail) {
           writer.write(`    ${s.dim(line)}\n`);
         }
       }
+      writer.write(`  ${s.dim(`Full runtime log: ${logFile}`)}\n`);
       writer.write(`\n  ${s.bold(s.red('GOD-X STARTUP FAILED — Server is not healthy.'))}\n\n`);
       return {
         exitCode: 1,
-        error: err instanceof Error ? err.message : String(err),
+        logFile,
+        error: failureMsg,
       };
     }
 
@@ -528,6 +682,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
         exitCode: 0,
         url: dashboardUrl,
         pid: childPid,
+        logFile,
         browser: browserResult,
         health: healthResult,
       };
@@ -541,9 +696,9 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
         if (shuttingDown) return;
         shuttingDown = true;
         writer.write(`\n  ${s.yellow(`[!] Received ${sig}. Stopping GOD-X server (PID ${childPid})...`)}\n`);
+        appendRuntimeLog(logFile, `[GOD-X CLI] Received ${sig}; stopping server (pid=${childPid})...\n`);
         void terminateProcessSafely(childPid, 5000).then(() => {
           clearServerState(runtimeDir);
-          logWriteStream?.end();
           writer.write(`  ${s.green('[✓] GOD-X server stopped cleanly.')}\n\n`);
           cleanupListeners();
           resolve(0);
@@ -565,7 +720,6 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
         if (shuttingDown) return;
         cleanupListeners();
         clearServerState(runtimeDir);
-        logWriteStream?.end();
         writer.write(
           `\n  ${s.yellow(`[!] GOD-X server process exited (code=${code ?? 0}).`)}\n\n`
         );
@@ -577,6 +731,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
       exitCode: foregroundExitCode,
       url: dashboardUrl,
       pid: childPid,
+      logFile,
       browser: browserResult,
       health: healthResult,
     };

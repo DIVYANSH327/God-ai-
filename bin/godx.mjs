@@ -2,11 +2,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
+
+function resolveTsxLoaderUrl() {
+  const loaderPath = path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+  return fs.existsSync(loaderPath) ? pathToFileURL(loaderPath).href : null;
+}
 
 function resolveTsxCliPath() {
   const pkgPath = path.join(projectRoot, 'node_modules', 'tsx', 'package.json');
@@ -28,10 +33,11 @@ function resolveTsxCliPath() {
 }
 
 const args = process.argv.slice(2);
+const tsxLoaderUrl = resolveTsxLoaderUrl();
 const tsxCli = resolveTsxCliPath();
 
 // Bootstrap fallback: allow `godx install` to work cleanly even before node_modules exists
-if (!tsxCli) {
+if (!tsxLoaderUrl && !tsxCli) {
   if (args[0]?.toLowerCase() === 'install') {
     let cmd = 'npm';
     let cmdArgs = ['install'];
@@ -65,7 +71,11 @@ if (!tsxCli) {
 }
 
 const cliEntry = path.join(projectRoot, 'src', 'cli', 'index.ts');
-const child = spawn(process.execPath, [tsxCli, cliEntry, ...args], {
+const spawnArgs = tsxLoaderUrl
+  ? ['--import', tsxLoaderUrl, cliEntry, ...args]
+  : [tsxCli, cliEntry, ...args];
+
+const child = spawn(process.execPath, spawnArgs, {
   cwd: projectRoot,
   env: process.env,
   stdio: 'inherit',

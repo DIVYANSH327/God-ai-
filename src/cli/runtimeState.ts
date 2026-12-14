@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -158,31 +160,100 @@ export function isTcpPortOpen(host: string, port: number, timeoutMs = 800): Prom
   });
 }
 
+interface DirectJsonResponse {
+  statusCode: number;
+  bodyText: string;
+}
+
+/**
+ * Performs a direct node:http/https request bypassing HTTP_PROXY / NODE_USE_ENV_PROXY
+ * and pinning IPv4 for 127.0.0.1 so local health probes report exact OS socket errors
+ * (e.g., ECONNREFUSED, ETIMEDOUT) instead of opaque undici `fetch failed` errors.
+ */
+function requestDirectJson(targetUrl: string, timeoutMs: number): Promise<DirectJsonResponse> {
+  return new Promise<DirectJsonResponse>((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const isIpv4Loopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+    const port = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === 'https:'
+        ? 443
+        : 80;
+
+    let settled = false;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = transport.request(
+      {
+        hostname: parsed.hostname === 'localhost' ? '127.0.0.1' : parsed.hostname,
+        port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        family: isIpv4Loopback ? 4 : undefined,
+        headers: {
+          Accept: 'application/json',
+          Connection: 'close',
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('error', (err) => finishError(err));
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            bodyText: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`HTTP probe timed out after ${timeoutMs}ms (${parsed.hostname}:${port})`));
+    });
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      const code = err.code ? `${err.code}: ` : '';
+      finishError(new Error(`${code}${err.message || 'Connection failed'}`));
+    });
+    req.end();
+  });
+}
+
 export async function probeGodxHealth(
   baseUrl: string,
   timeoutMs = 2500
 ): Promise<HealthProbeResult> {
   const start = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
+  const healthUrl = `${baseUrl.replace(/\/$/, '')}/api/health`;
 
   try {
-    const response = await fetch(`${baseUrl.replace(/\/$/, '')}/api/health`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
+    const response = await requestDirectJson(healthUrl, timeoutMs);
     const latencyMs = Date.now() - start;
     let payload: HealthProbePayload | undefined;
     try {
-      payload = (await response.json()) as HealthProbePayload;
+      payload = JSON.parse(response.bodyText) as HealthProbePayload;
     } catch {
       payload = undefined;
     }
 
     const isGodxReady =
-      response.ok &&
+      response.statusCode >= 200 &&
+      response.statusCode < 300 &&
       payload?.ok === true &&
       payload?.name === 'GOD-X' &&
       payload?.status === 'ready';
@@ -190,10 +261,10 @@ export async function probeGodxHealth(
     return {
       healthy: isGodxReady,
       reachable: true,
-      statusCode: response.status,
+      statusCode: response.statusCode,
       latencyMs,
       payload,
-      error: isGodxReady ? undefined : `Unexpected health response (HTTP ${response.status})`,
+      error: isGodxReady ? undefined : `Unexpected health response (HTTP ${response.statusCode})`,
     };
   } catch (err) {
     return {
@@ -203,8 +274,6 @@ export async function probeGodxHealth(
       latencyMs: Date.now() - start,
       error: err instanceof Error ? err.message : String(err),
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -212,25 +281,17 @@ export async function probeGodxSystemInfo(
   baseUrl: string,
   timeoutMs = 2500
 ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
+  const infoUrl = `${baseUrl.replace(/\/$/, '')}/api/system/info`;
 
   try {
-    const response = await fetch(`${baseUrl.replace(/\/$/, '')}/api/system/info`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      return { ok: false, error: `HTTP ${response.status}` };
+    const response = await requestDirectJson(infoUrl, timeoutMs);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      return { ok: false, error: `HTTP ${response.statusCode}` };
     }
-    const data = (await response.json()) as Record<string, unknown>;
+    const data = JSON.parse(response.bodyText) as Record<string, unknown>;
     return { ok: true, data };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
