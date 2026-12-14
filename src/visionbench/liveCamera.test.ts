@@ -177,6 +177,12 @@ async function startTestServer(options: {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    (req as express.Request & { authUser?: { uid: string; email: string; isAdmin: boolean; emailVerified: boolean } }).authUser = {
+      uid: 'live-camera-test-user',
+      email: 'camera@test.local',
+      isAdmin: false,
+      emailVerified: true,
+    };
     next();
   };
 

@@ -30,6 +30,11 @@ import {
   FUTURE_EXTERNAL_CONNECTORS,
   NATIVE_SPECIALIST_AGENTS,
 } from '../shared/multiAgentLogic.ts';
+import {
+  createEmergencyStopGuard,
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 
 export interface VoiceAuthenticatedRequest extends Request {
   authUser?: {
@@ -174,14 +179,23 @@ const VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
+export interface VoiceRouterOptions {
+  emergencyStopStore?: EmergencyStopPolicyStore;
+}
+
 export function createVoiceRouter(
   requireVerifiedFirebaseUser: (
     req: VoiceAuthenticatedRequest,
     res: Response,
     next: NextFunction
-  ) => Promise<void>
+  ) => Promise<void>,
+  options?: VoiceRouterOptions
 ): express.Router {
   const router = express.Router();
+  const enforceEmergencyStop = createEmergencyStopGuard({
+    store: options?.emergencyStopStore ?? defaultEmergencyStopStore,
+    actionLabel: 'GOD Voice',
+  });
 
   // Allow up to 4MB audio upload on /transcribe specifically, 512KB for other voice routes
   router.use('/transcribe', express.json({ limit: '4mb' }));
@@ -209,13 +223,8 @@ export function createVoiceRouter(
   router.post(
     '/converse',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: VoiceAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({
-          error: 'Emergency Stop is engaged. Disengage Emergency Stop before using GOD Voice.',
-        });
-        return;
-      }
 
       const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       if (!rawText || rawText.length > 2000) {
@@ -367,7 +376,7 @@ export function createVoiceRouter(
                   suppliedArtifact,
                   suppliedArtifactKind: suppliedArtifact ? 'logs' : undefined,
                   preferredAgentIds: preferredAgentId,
-                  emergencyStop: Boolean(req.body?.emergencyStop),
+                  emergencyStop: false,
                 });
 
                 toolsUsed.push({
@@ -503,11 +512,8 @@ export function createVoiceRouter(
   router.post(
     '/transcribe',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: VoiceAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
       const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/webm';
       const allowedMimes = ['audio/webm', 'audio/mp4', 'audio/wav', 'audio/ogg', 'audio/mpeg'];
@@ -553,11 +559,8 @@ export function createVoiceRouter(
   router.post(
     '/speak',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: VoiceAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
 
       const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       if (!rawText || rawText.length > 2400) {

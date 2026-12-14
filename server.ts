@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type NextFunction, type Request, type Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getApp, getApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
@@ -40,6 +40,15 @@ import { createMultiAgentRouter } from './src/server/multiAgentRoutes.ts';
 import { createQuantumShieldRouter } from './src/server/quantumShieldRoutes.ts';
 import { createVisionBenchRouter } from './src/server/visionBenchRoutes.ts';
 import { createGodxLlmRouter } from './src/server/godxLlmRoutes.ts';
+import { createEmergencyStopRouter } from './src/server/emergencyStopRoutes.ts';
+import { createDigitalCoreRouter } from './src/server/digitalCore/digitalCoreRoutes.ts';
+import { recordDigitalCoreAudit } from './src/server/digitalCore/auditLedger.ts';
+import { abortActiveMissionsForEmergencyStop } from './src/server/multiAgentOrchestrator.ts';
+import {
+  createCorsMiddleware,
+  createSecurityHeadersMiddleware,
+  mountProductionSpaFallback,
+} from './src/server/httpSecurity.ts';
 import {
   createAuthMiddlewares,
   type AuthenticatedRequest,
@@ -48,6 +57,8 @@ import {
   getQuantumShield,
   initializeQuantumShieldAsync,
 } from './src/server/quantumShieldCrypto.ts';
+import { resolvePostgresTlsConfig } from './src/db/postgresConfig.ts';
+import { createEmergencyStopGuard } from './src/db/securityPolicyRepository.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -103,11 +114,46 @@ const { requireVerifiedFirebaseUser, requireVerifiedAdmin } = createAuthMiddlewa
     } catch {
       // Never mask the HTTP 403 response if audit logging fails
     }
+    void recordDigitalCoreAudit({
+      category: 'admin',
+      eventType: 'ADMIN_ACCESS_DENIED',
+      severity: 'warning',
+      tenantId: uid,
+      actor: email || uid,
+      actorType: 'user',
+      target: `${method} ${reqPath}`,
+      outcome: 'deny',
+      detail: `Denied non-admin access attempt to privileged endpoint ${method} ${reqPath}.`,
+    }).catch(() => undefined);
+  },
+  onAuthFailure: ({ reason, path: reqPath, method, uid }) => {
+    void recordDigitalCoreAudit({
+      category: 'auth',
+      eventType: 'AUTH_FAILURE',
+      severity: 'warning',
+      tenantId: uid ?? null,
+      actor: uid ?? 'unauthenticated',
+      actorType: uid ? 'user' : 'anonymous',
+      target: `${method} ${reqPath}`,
+      outcome: 'deny',
+      detail: `Authentication rejected (${reason}) on ${method} ${reqPath}.`,
+    }).catch(() => undefined);
   },
 });
 
+const enforceGinEmergencyStop = createEmergencyStopGuard({
+  actionLabel: 'GIN research & telemetry analysis',
+});
+const enforceGriEmergencyStop = createEmergencyStopGuard({
+  actionLabel: 'GRI infrastructure & security research',
+});
 
 async function startServer() {
+  // Phase 2 Fail-Closed PostgreSQL TLS Check: validate TLS policy before booting if Postgres is configured
+  if (process.env.SQL_HOST?.trim()) {
+    resolvePostgresTlsConfig(process.env);
+  }
+
   // V-02 & V-04 Fail-Closed Startup Guard: eagerly initialize durable SecurityStateStore
   // and Quantum Shield (including Google Cloud KMS verification in production) before
   // configuring routes or binding the HTTP socket. If NODE_ENV=production and
@@ -120,17 +166,9 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // GOD Quantum Shield v1.0: Defense-in-depth transport & security headers
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=()');
-    const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
-    if (proto === 'https' || req.secure) {
-      res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
-    }
-    next();
-  });
+  // GOD Quantum Shield + Phase 2: Defense-in-depth CSP, Permissions-Policy, HSTS, and explicit CORS allowlist
+  app.use(createSecurityHeadersMiddleware());
+  app.use(createCorsMiddleware());
 
   // Mount route groups with dedicated payload limits BEFORE global 512kb JSON middleware
   app.use('/api/integrations/kaggle', createKaggleRouter(requireVerifiedAdmin));
@@ -142,6 +180,20 @@ async function startServer() {
 
   app.use(express.json({ limit: '512kb' }));
 
+  app.use(
+    '/api/system/emergency-stop',
+    createEmergencyStopRouter({
+      requireVerifiedUser: requireVerifiedFirebaseUser,
+      onEmergencyStopEngaged: (info) => abortActiveMissionsForEmergencyStop(info),
+    })
+  );
+  app.use(
+    '/api/digital-core',
+    createDigitalCoreRouter({
+      requireVerifiedUser: requireVerifiedFirebaseUser,
+      requireVerifiedAdmin,
+    })
+  );
   app.use('/api/sentinel', createSentinelRouter(requireVerifiedFirebaseUser));
   app.use('/api/discovery', createDiscoveryRouter(requireVerifiedFirebaseUser));
   app.use('/api/agents', createMultiAgentRouter(requireVerifiedFirebaseUser));
@@ -176,11 +228,8 @@ async function startServer() {
   app.post(
     '/api/gin/research',
     requireVerifiedFirebaseUser,
+    enforceGinEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged. Disengage before running research.' });
-        return;
-      }
       const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
       if (!rawQuery || rawQuery.length > 400) {
         res.status(400).json({ error: 'Research query must be between 1 and 400 characters.' });
@@ -199,11 +248,8 @@ async function startServer() {
   app.post(
     '/api/gin/robots-check',
     requireVerifiedFirebaseUser,
+    enforceGinEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
       if (!rawUrl || rawUrl.length > 300) {
         res.status(400).json({ error: 'Provide a valid public HTTPS domain or URL.' });
@@ -224,11 +270,8 @@ async function startServer() {
   app.post(
     '/api/gin/telemetry/analyze',
     requireVerifiedFirebaseUser,
+    enforceGinEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawAssets = Array.isArray(req.body?.assets) ? (req.body.assets as NetworkAssetRecord[]) : [];
       const recentQueries = Array.isArray(req.body?.recentQueries)
         ? req.body.recentQueries.filter((q: unknown): q is string => typeof q === 'string').slice(0, 5)
@@ -246,11 +289,8 @@ async function startServer() {
   app.post(
     '/api/gin/brain/plan',
     requireVerifiedFirebaseUser,
+    enforceGinEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawObjective = typeof req.body?.objective === 'string' ? req.body.objective.trim() : '';
       if (!rawObjective || rawObjective.length > 400) {
         res.status(400).json({ error: 'Provide a research objective (1–400 characters).' });
@@ -269,11 +309,8 @@ async function startServer() {
   app.post(
     '/api/gri/analyze-website',
     requireVerifiedFirebaseUser,
+    enforceGriEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
       if (!rawUrl || rawUrl.length > 240) {
         res.status(400).json({ error: 'Provide a valid public HTTPS website URL (max 240 chars).' });
@@ -297,11 +334,8 @@ async function startServer() {
   app.post(
     '/api/gri/backend-research',
     requireVerifiedFirebaseUser,
+    enforceGriEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       if (!rawTopic || rawTopic.length > 240) {
         res.status(400).json({ error: 'Provide a backend technology or public API topic (1–240 chars).' });
@@ -320,11 +354,8 @@ async function startServer() {
   app.post(
     '/api/gri/analyze-server',
     requireVerifiedFirebaseUser,
+    enforceGriEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawHost = typeof req.body?.hostname === 'string' ? req.body.hostname.trim() : '';
       if (!rawHost || rawHost.length > 240) {
         res.status(400).json({ error: 'Provide a valid public hostname or domain.' });
@@ -348,11 +379,8 @@ async function startServer() {
   app.post(
     '/api/gri/cve-search',
     requireVerifiedFirebaseUser,
+    enforceGriEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
       if (!rawQuery || rawQuery.length > 160) {
         res.status(400).json({ error: 'Enter a CVE ID, vendor, or software keyword (1–160 chars).' });
@@ -371,11 +399,8 @@ async function startServer() {
   app.post(
     '/api/gri/brain/compare-report',
     requireVerifiedFirebaseUser,
+    enforceGriEmergencyStop,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
       const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       const rawSnippets = Array.isArray(req.body?.sourceSnippets) ? req.body.sourceSnippets : [];
       if (!rawTopic || rawSnippets.length < 2) {
@@ -404,18 +429,42 @@ async function startServer() {
   );
 
   if (process.env.NODE_ENV !== 'production') {
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+      },
       appType: 'spa',
+    });
+    // Vite 8 middlewareMode still triggers transport.connect() to port 24678 from /@vite/client
+    // even when hmr is false, causing a CSP/WebSocket error in browsers (especially Safari/iOS).
+    // Serve Vite's real client exports (updateStyle, removeStyle, createHotContext, etc.) with
+    // the dead HMR WebSocket connect call disabled so strict CSP stays intact.
+    app.get('/@vite/client', async (_req: Request, res: Response, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed?.code) {
+          next();
+          return;
+        }
+        const safeClientCode = transformed.code.replace(
+          'transport.connect(createHMRHandler(handleMessage));',
+          '/* Vite HMR WebSocket disabled in middlewareMode */'
+        );
+        res.setHeader('Cache-Control', 'no-cache');
+        res.type('application/javascript; charset=utf-8').send(safeClientCode);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*all', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    mountProductionSpaFallback(app, distPath);
   }
 
   app.listen(PORT, '0.0.0.0', () => {

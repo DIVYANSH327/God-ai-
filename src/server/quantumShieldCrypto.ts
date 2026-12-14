@@ -12,6 +12,7 @@ import {
   type KeyRotationEvent,
   type KeyVersionMetadata,
   type KmsMode,
+  type QuantumShieldPublicHealth,
   type QuantumShieldStatusSnapshot,
   type RecoveryReadinessStatus,
   type ShieldAuditEventType,
@@ -1511,6 +1512,7 @@ export class QuantumShieldEngine {
     audience: string;
     payload: Record<string, unknown>;
     ttlSeconds?: number;
+    nowMs?: number;
   }): SignedAgentMessage {
     const identity = this.agentIdentities.get(params.agentId);
     if (!identity) {
@@ -1520,18 +1522,23 @@ export class QuantumShieldEngine {
       throw new Error(`Agent identity "${params.agentId}" is revoked and cannot sign messages.`);
     }
 
-    const nowMs = Date.now();
-    if (nowMs > Date.parse(identity.publicInfo.expiresAt)) {
-      // Automatically rotate short-lived agent credential before signing
-      this.issueAgentIdentity(
-        identity.publicInfo.agentId,
-        identity.publicInfo.agentName,
-        identity.publicInfo.permissions,
-        'auto_ttl_rotation'
+    const nowMs = params.nowMs ?? Date.now();
+    const identityExpiresMs = Date.parse(identity.publicInfo.expiresAt);
+    if (Number.isNaN(identityExpiresMs) || nowMs > identityExpiresMs) {
+      this.recordAudit({
+        eventType: 'AGENT_VERIFY_FAILED',
+        severity: 'warning',
+        actor: params.agentId,
+        target: params.audience,
+        detail: `Blocked signing with expired ML-DSA-65 agent identity "${params.agentId}" (expired ${identity.publicInfo.expiresAt}).`,
+        verified: false,
+      });
+      throw new Error(
+        `Agent identity "${params.agentId}" has expired (${identity.publicInfo.expiresAt}) and must be re-issued before signing.`
       );
     }
 
-    const activeIdentity = this.agentIdentities.get(params.agentId)!;
+    const activeIdentity = identity;
     const ttlSec = Math.max(30, Math.min(3600, params.ttlSeconds ?? 300));
     const messageId = `msg-${crypto.randomUUID()}`;
     const nonce = crypto.randomBytes(16).toString('base64url');
@@ -1574,14 +1581,16 @@ export class QuantumShieldEngine {
 
   /**
    * Durable multi-instance agent message signing: checks shared SecurityStateStore
-   * so revocations applied on another instance immediately block signing here too.
+   * so revocations and expirations applied across instances immediately block signing here too.
    */
   public async signAgentMessageAsync(params: {
     agentId: string;
     audience: string;
     payload: Record<string, unknown>;
     ttlSeconds?: number;
+    nowMs?: number;
   }): Promise<SignedAgentMessage> {
+    const nowMs = params.nowMs ?? Date.now();
     const persisted = await this.stateStore.agentIdentities.getByAgentId(params.agentId);
     if (persisted && persisted.status !== 'active') {
       const local = this.agentIdentities.get(params.agentId);
@@ -1592,8 +1601,25 @@ export class QuantumShieldEngine {
       }
       throw new Error(`Agent identity "${params.agentId}" is revoked and cannot sign messages.`);
     }
+    if (persisted) {
+      const persistedExpiresMs = Date.parse(persisted.expiresAt);
+      if (Number.isNaN(persistedExpiresMs) || nowMs > persistedExpiresMs) {
+        const audit = this.recordAudit({
+          eventType: 'AGENT_VERIFY_FAILED',
+          severity: 'warning',
+          actor: params.agentId,
+          target: params.audience,
+          detail: `Blocked signing with expired durable ML-DSA-65 identity "${params.agentId}" (expired ${persisted.expiresAt}).`,
+          verified: false,
+        });
+        await this.stateStore.auditEvents.record(audit);
+        throw new Error(
+          `Agent identity "${params.agentId}" has expired (${persisted.expiresAt}) and must be re-issued before signing.`
+        );
+      }
+    }
 
-    const signed = this.signAgentMessage(params);
+    const signed = this.signAgentMessage({ ...params, nowMs });
     await this.stateStore.agentIdentities.incrementCounters(params.agentId, {
       messagesSigned: 1,
     });
@@ -1646,6 +1672,14 @@ export class QuantumShieldEngine {
       return recordFailure(
         'AGENT_VERIFY_FAILED',
         `Key ID mismatch (expected ${identity.publicInfo.keyId}, got ${message.keyId}).`
+      );
+    }
+
+    const identityExpiresMs = Date.parse(identity.publicInfo.expiresAt);
+    if (Number.isNaN(identityExpiresMs) || nowMs > identityExpiresMs) {
+      return recordFailure(
+        'AGENT_VERIFY_FAILED',
+        `Agent identity "${message.agentId}" credential has expired (${identity.publicInfo.expiresAt}).`
       );
     }
 
@@ -1776,6 +1810,7 @@ export class QuantumShieldEngine {
     }
 
     let verifyPublicKey: Uint8Array | null = null;
+    let resolvedKeyExpiresAt: string | undefined;
     if (historicalKey) {
       if (historicalKey.agentId !== message.agentId) {
         return recordFailure('AGENT_VERIFY_FAILED', 'Key ID does not belong to signing agent.');
@@ -1786,15 +1821,38 @@ export class QuantumShieldEngine {
           `Signing key "${message.keyId}" has been revoked.`
         );
       }
+      resolvedKeyExpiresAt = historicalKey.expiresAt;
       verifyPublicKey = Uint8Array.from(Buffer.from(historicalKey.publicKeyB64, 'base64'));
     } else if (persistedIdentity && persistedIdentity.keyId === message.keyId) {
+      resolvedKeyExpiresAt = persistedIdentity.expiresAt;
       verifyPublicKey = Uint8Array.from(Buffer.from(persistedIdentity.publicKeyB64, 'base64'));
     } else if (localIdentity && localIdentity.publicInfo.keyId === message.keyId) {
+      resolvedKeyExpiresAt = localIdentity.publicInfo.expiresAt;
       verifyPublicKey = localIdentity.publicKey;
     } else {
       return recordFailure(
         'AGENT_VERIFY_FAILED',
         `Key ID mismatch (unknown or unissued keyId "${message.keyId}" for agent "${message.agentId}").`
+      );
+    }
+
+    const effectiveIdentityExpiresAt =
+      persistedIdentity?.expiresAt ?? localIdentity?.publicInfo.expiresAt;
+    const identityExpiresMs = effectiveIdentityExpiresAt
+      ? Date.parse(effectiveIdentityExpiresAt)
+      : Number.NaN;
+    if (Number.isNaN(identityExpiresMs) || nowMs > identityExpiresMs) {
+      return recordFailure(
+        'AGENT_VERIFY_FAILED',
+        `Agent identity "${message.agentId}" credential has expired (${effectiveIdentityExpiresAt || 'invalid'}).`
+      );
+    }
+
+    const keyExpiresMs = resolvedKeyExpiresAt ? Date.parse(resolvedKeyExpiresAt) : Number.NaN;
+    if (Number.isNaN(keyExpiresMs) || nowMs > keyExpiresMs) {
+      return recordFailure(
+        'AGENT_VERIFY_FAILED',
+        `Signing key "${message.keyId}" for agent "${message.agentId}" has expired (${resolvedKeyExpiresAt || 'invalid'}).`
       );
     }
 
@@ -1894,6 +1952,7 @@ export class QuantumShieldEngine {
     artifactName: string;
     artifactContent: string | Buffer;
     signerAgentId?: string;
+    nowMs?: number;
   }): SignedReleaseManifest {
     const signerId = params.signerAgentId || 'god_commander';
     const identity = this.agentIdentities.get(signerId);
@@ -1901,8 +1960,24 @@ export class QuantumShieldEngine {
       throw new Error(`Active ML-DSA-65 signer "${signerId}" is unavailable.`);
     }
 
+    const nowMs = params.nowMs ?? Date.now();
+    const identityExpiresMs = Date.parse(identity.publicInfo.expiresAt);
+    if (Number.isNaN(identityExpiresMs) || nowMs > identityExpiresMs) {
+      this.recordAudit({
+        eventType: 'RELEASE_VERIFY_FAILED',
+        severity: 'critical',
+        actor: signerId,
+        target: params.artifactName,
+        detail: `Blocked release signing with expired ML-DSA-65 signer identity "${signerId}" (expired ${identity.publicInfo.expiresAt}).`,
+        verified: false,
+      });
+      throw new Error(
+        `Release signer identity "${signerId}" has expired (${identity.publicInfo.expiresAt}) and must be re-issued before signing release manifests.`
+      );
+    }
+
     const artifactSha384 = sha384Hex(params.artifactContent);
-    const signedAt = new Date().toISOString();
+    const signedAt = new Date(nowMs).toISOString();
     const unsigned = {
       schemaVersion: 'god-qs-release-v1' as const,
       algorithm: 'ML-DSA-65' as const,
@@ -1936,8 +2011,10 @@ export class QuantumShieldEngine {
 
   public verifyReleaseManifest(
     manifest: SignedReleaseManifest,
-    artifactContent?: string | Buffer
+    artifactContent?: string | Buffer,
+    options?: { nowMs?: number }
   ): { valid: boolean; reason?: string } {
+    const nowMs = options?.nowMs ?? Date.now();
     const identity = this.agentIdentities.get(manifest.signerAgentId);
     if (!identity || identity.publicInfo.status !== 'active') {
       this.recordAudit({
@@ -1949,6 +2026,53 @@ export class QuantumShieldEngine {
         verified: false,
       });
       return { valid: false, reason: 'Release signer identity is missing or revoked.' };
+    }
+
+    if (identity.publicInfo.keyId !== manifest.keyId) {
+      this.recordAudit({
+        eventType: 'RELEASE_VERIFY_FAILED',
+        severity: 'critical',
+        actor: manifest.signerAgentId,
+        target: manifest.artifactName,
+        detail: `Release signer key ID mismatch (expected ${identity.publicInfo.keyId}, got ${manifest.keyId}).`,
+        verified: false,
+      });
+      return {
+        valid: false,
+        reason: `Release signer key ID mismatch (expected ${identity.publicInfo.keyId}, got ${manifest.keyId}).`,
+      };
+    }
+
+    const identityExpiresMs = Date.parse(identity.publicInfo.expiresAt);
+    if (Number.isNaN(identityExpiresMs) || nowMs > identityExpiresMs) {
+      this.recordAudit({
+        eventType: 'RELEASE_VERIFY_FAILED',
+        severity: 'critical',
+        actor: manifest.signerAgentId,
+        target: manifest.artifactName,
+        detail: `Release signer identity "${manifest.signerAgentId}" credential has expired (${identity.publicInfo.expiresAt}).`,
+        verified: false,
+      });
+      return {
+        valid: false,
+        reason: `Release signer identity "${manifest.signerAgentId}" credential has expired (${identity.publicInfo.expiresAt}).`,
+      };
+    }
+
+    const signedAtMs = Date.parse(manifest.signedAt);
+    if (Number.isNaN(signedAtMs) || signedAtMs > identityExpiresMs) {
+      this.recordAudit({
+        eventType: 'RELEASE_VERIFY_FAILED',
+        severity: 'critical',
+        actor: manifest.signerAgentId,
+        target: manifest.artifactName,
+        detail: 'Release manifest signedAt timestamp is invalid or exceeds signer identity expiration.',
+        verified: false,
+      });
+      return {
+        valid: false,
+        reason: 'Release manifest timestamp is invalid or outside signer credential validity window.',
+      };
     }
 
     if (artifactContent !== undefined) {
@@ -2012,14 +2136,16 @@ export class QuantumShieldEngine {
   }
 
   /**
-   * Validate timestamp freshness, request ID uniqueness (anti-replay), and optional HMAC-SHA-384 signature
-   * for machine-to-machine API routes such as Kaggle ingestion.
+   * Validate timestamp freshness, request ID uniqueness (anti-replay), and HMAC-SHA-384 signature
+   * over the exact raw request bytes for machine-to-machine API routes such as Kaggle ingestion.
    */
   public validateApiReplayAndTimestamp(params: {
     requestId: string;
     timestampHeader: string;
     requireHeaders: boolean;
+    requireSignature?: boolean;
     signatureHeader?: string;
+    rawBody?: Buffer | string;
     rawBodyCanonical?: string;
     sharedSecret?: string;
     nowMs?: number;
@@ -2027,9 +2153,11 @@ export class QuantumShieldEngine {
     const nowMs = params.nowMs ?? Date.now();
     const requestId = params.requestId.trim();
     const tsRaw = params.timestampHeader.trim();
+    const sigRaw = (params.signatureHeader ?? '').trim();
+    const requireSignature = Boolean(params.requireSignature);
 
     if (!requestId && !tsRaw) {
-      if (params.requireHeaders) {
+      if (params.requireHeaders || requireSignature || Boolean(sigRaw)) {
         return {
           ok: false,
           statusCode: 400,
@@ -2084,16 +2212,61 @@ export class QuantumShieldEngine {
       };
     }
 
-    if (params.signatureHeader && params.sharedSecret && params.rawBodyCanonical !== undefined) {
-      const providedSig = params.signatureHeader.trim().replace(/^sha384=/i, '');
+    let verifiedSignatureDigest: string | null = null;
+    if (requireSignature || sigRaw) {
+      if (!sigRaw) {
+        this.recordAudit({
+          eventType: 'KAGGLE_AUTH_FAILED',
+          severity: 'critical',
+          actor: 'kaggle_api',
+          target: requestId,
+          detail: 'Rejected Kaggle request missing required X-GOD-Signature (HMAC-SHA-384).',
+          verified: false,
+        });
+        return {
+          ok: false,
+          statusCode: 401,
+          error: 'Missing required X-GOD-Signature (HMAC-SHA-384) header.',
+          replayProtected: false,
+        };
+      }
+      if (!params.sharedSecret) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: 'Shared webhook signing secret is not configured on the server.',
+          replayProtected: false,
+        };
+      }
+      const bodyBytes =
+        params.rawBody !== undefined
+          ? Buffer.isBuffer(params.rawBody)
+            ? params.rawBody
+            : Buffer.from(params.rawBody, 'utf8')
+          : params.rawBodyCanonical !== undefined
+            ? Buffer.from(params.rawBodyCanonical, 'utf8')
+            : null;
+      if (bodyBytes === null) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: 'Raw request body is unavailable for HMAC-SHA-384 verification.',
+          replayProtected: false,
+        };
+      }
+
+      const providedSig = sigRaw.replace(/^sha384=/i, '').toLowerCase();
       const expectedSig = crypto
         .createHmac('sha384', params.sharedSecret)
-        .update(`${tsRaw}.${requestId}.${params.rawBodyCanonical}`)
+        .update(`${tsRaw}.${requestId}.`, 'utf8')
+        .update(bodyBytes)
         .digest('hex');
 
-      const providedBuf = Buffer.from(providedSig, 'utf8');
-      const expectedBuf = Buffer.from(expectedSig, 'utf8');
+      const isValidHexFormat = /^[0-9a-f]{96}$/.test(providedSig);
+      const providedBuf = isValidHexFormat ? Buffer.from(providedSig, 'hex') : Buffer.alloc(0);
+      const expectedBuf = Buffer.from(expectedSig, 'hex');
       if (
+        !isValidHexFormat ||
         providedBuf.length !== expectedBuf.length ||
         !crypto.timingSafeEqual(providedBuf, expectedBuf)
       ) {
@@ -2112,42 +2285,51 @@ export class QuantumShieldEngine {
           replayProtected: false,
         };
       }
+      verifiedSignatureDigest = sha384Hex(providedSig);
     }
 
     this.pruneNonceCache(this.kaggleRequestIdCache, nowMs);
-    if (this.kaggleRequestIdCache.has(requestId)) {
+    const sigReplayKey = verifiedSignatureDigest ? `sig:${verifiedSignatureDigest}` : null;
+    if (
+      this.kaggleRequestIdCache.has(requestId) ||
+      (sigReplayKey && this.kaggleRequestIdCache.has(sigReplayKey))
+    ) {
       this.recordAudit({
         eventType: 'KAGGLE_REPLAY_BLOCKED',
         severity: 'critical',
         actor: 'kaggle_api',
         target: requestId,
-        detail: `Replay attack blocked: duplicate X-GOD-Request-Id "${requestId}".`,
+        detail: `Replay attack blocked: duplicate X-GOD-Request-Id or X-GOD-Signature ("${requestId}").`,
         verified: false,
       });
       return {
         ok: false,
         statusCode: 409,
-        error: `Replay detected: X-GOD-Request-Id "${requestId}" was already processed.`,
+        error: `Replay detected: request "${requestId}" or its signature was already processed.`,
         replayProtected: true,
       };
     }
 
-    this.kaggleRequestIdCache.set(requestId, {
-      expiresAtMs: nowMs + REPLAY_MAX_SKEW_SECONDS * 2 * 1000,
-    });
+    const cacheExpiry = nowMs + REPLAY_MAX_SKEW_SECONDS * 2 * 1000;
+    this.kaggleRequestIdCache.set(requestId, { expiresAtMs: cacheExpiry });
+    if (sigReplayKey) {
+      this.kaggleRequestIdCache.set(sigReplayKey, { expiresAtMs: cacheExpiry });
+    }
 
     return { ok: true, replayProtected: true };
   }
 
   /**
    * Durable multi-instance API replay & timestamp protection backed by
-   * atomic `ReplayProtectionRepository.claimNonce()`.
+   * atomic `ReplayProtectionRepository.claimNonce()` and raw-byte HMAC-SHA-384 verification.
    */
   public async validateApiReplayAndTimestampAsync(params: {
     requestId: string;
     timestampHeader: string;
     requireHeaders: boolean;
+    requireSignature?: boolean;
     signatureHeader?: string;
+    rawBody?: Buffer | string;
     rawBodyCanonical?: string;
     sharedSecret?: string;
     nowMs?: number;
@@ -2155,9 +2337,11 @@ export class QuantumShieldEngine {
     const nowMs = params.nowMs ?? Date.now();
     const requestId = params.requestId.trim();
     const tsRaw = params.timestampHeader.trim();
+    const sigRaw = (params.signatureHeader ?? '').trim();
+    const requireSignature = Boolean(params.requireSignature);
 
     if (!requestId && !tsRaw) {
-      if (params.requireHeaders) {
+      if (params.requireHeaders || requireSignature || Boolean(sigRaw)) {
         return {
           ok: false,
           statusCode: 400,
@@ -2213,16 +2397,62 @@ export class QuantumShieldEngine {
       };
     }
 
-    if (params.signatureHeader && params.sharedSecret && params.rawBodyCanonical !== undefined) {
-      const providedSig = params.signatureHeader.trim().replace(/^sha384=/i, '');
+    let verifiedSignatureDigest: string | null = null;
+    if (requireSignature || sigRaw) {
+      if (!sigRaw) {
+        const audit = this.recordAudit({
+          eventType: 'KAGGLE_AUTH_FAILED',
+          severity: 'critical',
+          actor: 'kaggle_api',
+          target: requestId,
+          detail: 'Rejected Kaggle request missing required X-GOD-Signature (HMAC-SHA-384).',
+          verified: false,
+        });
+        await this.stateStore.auditEvents.record(audit);
+        return {
+          ok: false,
+          statusCode: 401,
+          error: 'Missing required X-GOD-Signature (HMAC-SHA-384) header.',
+          replayProtected: false,
+        };
+      }
+      if (!params.sharedSecret) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: 'Shared webhook signing secret is not configured on the server.',
+          replayProtected: false,
+        };
+      }
+      const bodyBytes =
+        params.rawBody !== undefined
+          ? Buffer.isBuffer(params.rawBody)
+            ? params.rawBody
+            : Buffer.from(params.rawBody, 'utf8')
+          : params.rawBodyCanonical !== undefined
+            ? Buffer.from(params.rawBodyCanonical, 'utf8')
+            : null;
+      if (bodyBytes === null) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: 'Raw request body is unavailable for HMAC-SHA-384 verification.',
+          replayProtected: false,
+        };
+      }
+
+      const providedSig = sigRaw.replace(/^sha384=/i, '').toLowerCase();
       const expectedSig = crypto
         .createHmac('sha384', params.sharedSecret)
-        .update(`${tsRaw}.${requestId}.${params.rawBodyCanonical}`)
+        .update(`${tsRaw}.${requestId}.`, 'utf8')
+        .update(bodyBytes)
         .digest('hex');
 
-      const providedBuf = Buffer.from(providedSig, 'utf8');
-      const expectedBuf = Buffer.from(expectedSig, 'utf8');
+      const isValidHexFormat = /^[0-9a-f]{96}$/.test(providedSig);
+      const providedBuf = isValidHexFormat ? Buffer.from(providedSig, 'hex') : Buffer.alloc(0);
+      const expectedBuf = Buffer.from(expectedSig, 'hex');
       if (
+        !isValidHexFormat ||
         providedBuf.length !== expectedBuf.length ||
         !crypto.timingSafeEqual(providedBuf, expectedBuf)
       ) {
@@ -2242,15 +2472,17 @@ export class QuantumShieldEngine {
           replayProtected: false,
         };
       }
+      verifiedSignatureDigest = sha384Hex(providedSig);
     }
 
+    const claimExpiryMs = nowMs + REPLAY_MAX_SKEW_SECONDS * 2 * 1000;
     const claim = await this.stateStore.replayProtection.claimNonce({
       replayKey: `kaggle:${requestId}`,
       scope: 'kaggle_api',
       nonce: requestId,
       requestId,
       observedTimestampIso: new Date(tsMs).toISOString(),
-      expiresAtMs: nowMs + REPLAY_MAX_SKEW_SECONDS * 2 * 1000,
+      expiresAtMs: claimExpiryMs,
       nowMs,
     });
 
@@ -2270,6 +2502,35 @@ export class QuantumShieldEngine {
         error: `Replay detected: X-GOD-Request-Id "${requestId}" was already processed.`,
         replayProtected: true,
       };
+    }
+
+    if (verifiedSignatureDigest) {
+      const sigClaim = await this.stateStore.replayProtection.claimNonce({
+        replayKey: `kaggle_sig:${verifiedSignatureDigest}`,
+        scope: 'kaggle_api',
+        nonce: verifiedSignatureDigest,
+        requestId,
+        observedTimestampIso: new Date(tsMs).toISOString(),
+        expiresAtMs: claimExpiryMs,
+        nowMs,
+      });
+      if (!sigClaim.accepted) {
+        const audit = this.recordAudit({
+          eventType: 'KAGGLE_REPLAY_BLOCKED',
+          severity: 'critical',
+          actor: 'kaggle_api',
+          target: requestId,
+          detail: `Replay attack blocked: duplicate X-GOD-Signature digest for request "${requestId}".`,
+          verified: false,
+        });
+        await this.stateStore.auditEvents.record(audit);
+        return {
+          ok: false,
+          statusCode: 409,
+          error: 'Replay detected: X-GOD-Signature was already processed.',
+          replayProtected: true,
+        };
+      }
     }
 
     return { ok: true, replayProtected: true };
@@ -2320,6 +2581,29 @@ export class QuantumShieldEngine {
       hstsEnforcedOnHttps: true,
       mutualAuthSupported:
         'Application-layer ML-DSA-65 agent signing + Firebase JWT verification active; outbound mTLS reserved for future external connectors.',
+    };
+  }
+
+  /**
+   * Minimal, strictly non-sensitive public liveness/health summary.
+   * Never exposes audit logs, operator emails, agent identities, key fingerprints,
+   * rotation history, or KMS resource paths.
+   */
+  public getPublicHealthStatus(): QuantumShieldPublicHealth {
+    return {
+      status: 'operational',
+      version: QUANTUM_SHIELD_VERSION,
+      timestamp: new Date().toISOString(),
+      cryptographicPrimitives: {
+        symmetricDataEncryption: 'AES-256-GCM',
+        keyDerivation: 'HKDF-SHA-384',
+        postQuantumKem: 'ML-KEM-768',
+        postQuantumSignatures: 'ML-DSA-65',
+        passwordHashing: 'Argon2id',
+      },
+      cloudKmsConfigured: this.kmsMode === 'google_cloud_kms',
+      durableSharedStateEnabled: this.stateStore.isDurableSharedStore,
+      detailedTelemetryRequiresAdmin: true,
     };
   }
 

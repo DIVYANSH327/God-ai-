@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  SentinelTenantConflictError,
   appendSentinelAuditLog,
   authenticateAgentDevice,
   createEnrollmentToken,
@@ -16,6 +17,11 @@ import {
   updateAgentGovernanceConfig,
   upsertSentinelUser,
 } from '../db/sentinelRepository.ts';
+import {
+  createEmergencyStopGuard,
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 import {
   buildIncidentTimeline,
   buildSentinelTopology,
@@ -79,14 +85,24 @@ function checkAgentRateLimit(key: string): boolean {
   return true;
 }
 
+export interface SentinelRouterOptions {
+  emergencyStopStore?: EmergencyStopPolicyStore;
+}
+
 export function createSentinelRouter(
   requireVerifiedFirebaseUser: (
     req: SentinelAuthenticatedRequest,
     res: Response,
     next: NextFunction
-  ) => Promise<void>
+  ) => Promise<void>,
+  options?: SentinelRouterOptions
 ): express.Router {
   const router = express.Router();
+  const emergencyStopStore = options?.emergencyStopStore ?? defaultEmergencyStopStore;
+  const enforceEmergencyStop = createEmergencyStopGuard({
+    store: emergencyStopStore,
+    actionLabel: 'Sentinel operations',
+  });
 
   // =========================================================================
   // 1. AGENT-FACING INBOUND ENDPOINTS (Enrolled Device Token Authentication)
@@ -419,15 +435,9 @@ export function createSentinelRouter(
   router.post(
     '/correlate',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: SentinelAuthenticatedRequest, res: Response) => {
       try {
-        const body = (req.body || {}) as { emergencyStop?: boolean };
-        if (body.emergencyStop) {
-          res.status(423).json({
-            error: 'Global Emergency Stop is engaged. Release Emergency Stop before running correlation.',
-          });
-          return;
-        }
         const uid = req.authUser!.uid;
         const actor = req.authUser!.email || uid;
         await upsertSentinelUser(uid, actor);
@@ -510,20 +520,14 @@ export function createSentinelRouter(
   router.post(
     '/investigate',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: SentinelAuthenticatedRequest, res: Response) => {
       try {
         const body = (req.body || {}) as {
           incidentId?: string;
           agentId?: string;
           playbookId?: PlaybookId;
-          emergencyStop?: boolean;
         };
-        if (body.emergencyStop) {
-          res.status(423).json({
-            error: 'Global Emergency Stop is engaged. Release Emergency Stop before running AI investigations.',
-          });
-          return;
-        }
 
         const uid = req.authUser!.uid;
         const actor = req.authUser!.email || uid;
@@ -531,9 +535,18 @@ export function createSentinelRouter(
 
         const overview = await getSentinelOverviewForUser(uid);
 
-        const existingIncident = body.incidentId
-          ? overview.incidents.find((i) => i.id === body.incidentId)
+        const requestedIncidentId =
+          typeof body.incidentId === 'string' ? body.incidentId.trim() : '';
+        const existingIncident = requestedIncidentId
+          ? overview.incidents.find((i) => i.id === requestedIncidentId)
           : undefined;
+
+        if (requestedIncidentId && !existingIncident) {
+          res.status(403).json({
+            error: 'Incident not found or not owned by this operator.',
+          });
+          return;
+        }
 
         let targetEvents = overview.events;
         if (existingIncident && existingIncident.evidenceEventIds.length > 0) {
@@ -623,6 +636,10 @@ export function createSentinelRouter(
           queuedApprovals,
         });
       } catch (error) {
+        if (error instanceof SentinelTenantConflictError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
         const msg = error instanceof Error ? error.message : 'Central Brain investigation failed.';
         res.status(500).json({ error: msg });
       }
@@ -632,19 +649,13 @@ export function createSentinelRouter(
   router.post(
     '/milestone-drill',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: SentinelAuthenticatedRequest, res: Response) => {
       try {
         const body = (req.body || {}) as {
           region?: string;
           hostname?: string;
-          emergencyStop?: boolean;
         };
-        if (body.emergencyStop) {
-          res.status(423).json({
-            error: 'Global Emergency Stop is engaged. Release Emergency Stop before running drills.',
-          });
-          return;
-        }
 
         const uid = req.authUser!.uid;
         const actor = req.authUser!.email || uid;
@@ -823,6 +834,7 @@ export function createSentinelRouter(
   router.post(
     '/approvals',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: SentinelAuthenticatedRequest, res: Response) => {
       try {
         const uid = req.authUser!.uid;
@@ -830,12 +842,6 @@ export function createSentinelRouter(
         await upsertSentinelUser(uid, actor);
 
         const body = (req.body || {}) as Record<string, unknown>;
-        if (body.emergencyStop === true) {
-          res.status(423).json({
-            error: 'Global Emergency Stop is engaged. Release Emergency Stop before queuing containment actions.',
-          });
-          return;
-        }
         const validation = validateDefensiveActionRequest({
           agentId: String(body.agentId || ''),
           actionType: String(body.actionType || ''),
@@ -875,18 +881,31 @@ export function createSentinelRouter(
         const body = (req.body || {}) as {
           decision?: string;
           decisionNote?: string;
-          emergencyStop?: boolean;
         };
-        if (body.emergencyStop === true && body.decision === 'approved') {
-          res.status(423).json({
-            error: 'Global Emergency Stop is engaged. Release Emergency Stop before approving defensive actions.',
-          });
-          return;
-        }
         const decision = body.decision === 'approved' || body.decision === 'rejected' ? body.decision : null;
         if (!decision) {
           res.status(400).json({ error: 'decision must be "approved" or "rejected".' });
           return;
+        }
+        if (decision === 'approved') {
+          let policyState;
+          try {
+            policyState = await emergencyStopStore.getEffectiveState(uid);
+          } catch {
+            res.status(503).json({
+              error: 'Unable to verify authoritative Emergency Stop policy. Approval blocked fail-closed.',
+            });
+            return;
+          }
+          if (policyState.engaged) {
+            res.status(423).json({
+              error:
+                'Emergency Stop is engaged (server-enforced policy). Release Emergency Stop before approving defensive actions.',
+              emergencyStop: true,
+              scope: policyState.scope,
+            });
+            return;
+          }
         }
 
         const decided = await decideHumanApprovalAction({

@@ -23,6 +23,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { sanitizeClientErrorMessage } from '../lib/piiRedaction';
 import { useGodWorkspace } from '../context/GodWorkspaceContext';
 import {
   KAGGLE_COLLECTION_NAME,
@@ -192,11 +193,12 @@ export const KaggleLabView: React.FC = () => {
         }
       },
       (err) => {
-        // Surface clear error without throwing out of snapshot listener
-        console.error('kaggle_runs listener error:', err);
+        // Surface clear, PII-redacted error without throwing out of snapshot listener
+        const safeMsg = sanitizeClientErrorMessage(err);
+        console.error('kaggle_runs listener error:', safeMsg);
         setActionMsg({
           type: 'err',
-          text: `Firestore read error on ${KAGGLE_COLLECTION_NAME}: ${err.message}`,
+          text: `Firestore read error on ${KAGGLE_COLLECTION_NAME}: ${safeMsg}`,
         });
       }
     );
@@ -338,13 +340,18 @@ payload = {
 
 req_id = f"kgl-{uuid.uuid4()}"
 ts = str(int(time.time()))
-canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-sig = hmac.new(TOKEN.encode(), f"{ts}.{req_id}.{canonical}".encode(), hashlib.sha384).hexdigest()
+raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+sig = hmac.new(
+    TOKEN.encode("utf-8"),
+    f"{ts}.{req_id}.".encode("utf-8") + raw_body,
+    hashlib.sha384,
+).hexdigest()
 
 resp = requests.post(
     GOD_URL,
-    json=payload,
+    data=raw_body,
     headers={
+        "Content-Type": "application/json",
         "Authorization": f"Bearer {TOKEN}",
         "X-GOD-Request-Id": req_id,
         "X-GOD-Timestamp": ts,

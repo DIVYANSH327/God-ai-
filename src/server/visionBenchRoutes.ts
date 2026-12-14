@@ -42,6 +42,16 @@ import {
   resolveConfiguredVisionModel,
   type LiveVisionClientLike,
 } from '../visionbench/liveCameraAnalyzer.ts';
+import {
+  createOperationRateLimiter,
+  type OperationRateLimitConsumer,
+} from './authMiddleware.ts';
+import { getQuantumShield } from './quantumShieldCrypto.ts';
+import {
+  createEmergencyStopGuard,
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 
 const ALLOWED_DIFFICULTIES: readonly SceneDifficulty[] = ['easy', 'medium', 'hard'];
 const ALLOWED_DIFFICULTY_MODES: readonly SceneDifficultyMode[] = ['mixed', 'easy', 'medium', 'hard'];
@@ -81,12 +91,47 @@ export interface VisionBenchDemoStep {
 export interface VisionBenchRouterOptions {
   requireVerifiedUser: RequestHandler;
   visionClient?: LiveVisionClientLike;
+  consumeRateLimit?: OperationRateLimitConsumer;
+  emergencyStopStore?: EmergencyStopPolicyStore;
 }
+
+const defaultVisionBenchRateLimitConsumer: OperationRateLimitConsumer = (params) =>
+  getQuantumShield().getStateStore().rateLimits.consume(params);
 
 export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
   const router = express.Router();
   const standardJson = express.json({ limit: '512kb' });
   const liveCameraJson = express.json({ limit: '6mb' });
+  const consumeRateLimit = options.consumeRateLimit ?? defaultVisionBenchRateLimitConsumer;
+  const enforceEmergencyStop = createEmergencyStopGuard({
+    store: options.emergencyStopStore ?? defaultEmergencyStopStore,
+    actionLabel: 'VisionBench AI analysis',
+  });
+
+  const liveCameraRateLimit = createOperationRateLimiter({
+    operation: 'visionbench_live_camera',
+    maxRequests: 12,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const computeRateLimit = createOperationRateLimiter({
+    operation: 'visionbench_compute',
+    maxRequests: 15,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const sceneImageRateLimit = createOperationRateLimiter({
+    operation: 'visionbench_scene_image',
+    maxRequests: 60,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const evaluateRateLimit = createOperationRateLimiter({
+    operation: 'visionbench_evaluate',
+    maxRequests: 6,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
 
   // Live Camera Vision AI — Read-only status (no secrets, no private data)
   router.get('/live-camera/status', (_req: Request, res: Response) => {
@@ -108,6 +153,8 @@ export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
   router.post(
     '/live-camera/analyze',
     options.requireVerifiedUser,
+    enforceEmergencyStop,
+    liveCameraRateLimit,
     liveCameraJson,
     async (req: Request, res: Response) => {
       const validation = validateCameraAnalyzePayload(req.body);
@@ -210,45 +257,60 @@ export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
     });
   });
 
-  // 2. Deterministic Dataset + Oracle Verification Generator
-  router.post('/generate', (req: Request, res: Response) => {
-    const baseSeed = parseSeed(req.body?.baseSeed, DEFAULT_BASE_SEED);
-    const sceneCount = parseBoundedInt(req.body?.sceneCount, 24, 1, 30);
-    const difficultyMode = parseDifficultyMode(req.body?.difficultyMode);
-    const density = parseDensity(req.body?.density);
-    const dataset = getOrCreateDataset(baseSeed, sceneCount, difficultyMode, density);
-    res.json({ dataset });
-  });
+  // 2. Deterministic Dataset + Oracle Verification Generator (Authenticated + Rate Limited)
+  router.post(
+    '/generate',
+    options.requireVerifiedUser,
+    computeRateLimit,
+    (req: Request, res: Response) => {
+      const baseSeed = parseSeed(req.body?.baseSeed, DEFAULT_BASE_SEED);
+      const sceneCount = parseBoundedInt(req.body?.sceneCount, 24, 1, 30);
+      const difficultyMode = parseDifficultyMode(req.body?.difficultyMode);
+      const density = parseDensity(req.body?.density);
+      const dataset = getOrCreateDataset(baseSeed, sceneCount, difficultyMode, density);
+      res.json({ dataset });
+    }
+  );
 
-  // 3. Deterministic PNG Scene Renderer (streams real standards-compliant PNG)
-  router.get('/scenes/:sceneId/image.png', (req: Request, res: Response) => {
-    const sceneIndex = parseBoundedInt(req.query.sceneIndex, 1, 1, 100);
-    const seed = parseSeed(req.query.seed, (DEFAULT_BASE_SEED + sceneIndex * 7919) >>> 0);
-    const rawDiff = String(req.query.difficulty ?? '');
-    const difficulty: SceneDifficulty = ALLOWED_DIFFICULTIES.includes(rawDiff as SceneDifficulty)
-      ? (rawDiff as SceneDifficulty)
-      : sceneIndex % 3 === 1
-        ? 'easy'
-        : sceneIndex % 3 === 2
-          ? 'medium'
-          : 'hard';
-    const density = parseDensity(req.query.density);
+  // 3. Deterministic PNG Scene Renderer (Authenticated + Rate Limited)
+  router.get(
+    '/scenes/:sceneId/image.png',
+    options.requireVerifiedUser,
+    sceneImageRateLimit,
+    (req: Request, res: Response) => {
+      const sceneIndex = parseBoundedInt(req.query.sceneIndex, 1, 1, 100);
+      const seed = parseSeed(req.query.seed, (DEFAULT_BASE_SEED + sceneIndex * 7919) >>> 0);
+      const rawDiff = String(req.query.difficulty ?? '');
+      const difficulty: SceneDifficulty = ALLOWED_DIFFICULTIES.includes(rawDiff as SceneDifficulty)
+        ? (rawDiff as SceneDifficulty)
+        : sceneIndex % 3 === 1
+          ? 'easy'
+          : sceneIndex % 3 === 2
+            ? 'medium'
+            : 'hard';
+      const density = parseDensity(req.query.density);
 
-    const scene = generateWarehouseScene({
-      seed,
-      sceneIndex,
-      difficulty,
-      density,
-    });
-    const pngBuffer = renderWarehouseScenePng(scene);
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.setHeader('Content-Disposition', `inline; filename="${scene.imageFilename}"`);
-    res.send(pngBuffer);
-  });
+      const scene = generateWarehouseScene({
+        seed,
+        sceneIndex,
+        difficulty,
+        density,
+      });
+      const pngBuffer = renderWarehouseScenePng(scene);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Content-Disposition', `inline; filename="${scene.imageFilename}"`);
+      res.send(pngBuffer);
+    }
+  );
 
-  // 4. Run Vision Model Evaluation (Live Gemini if configured, or clearly labeled Offline Test Harness)
-  router.post('/evaluate', async (req: Request, res: Response) => {
+  // 4. Run Vision Model Evaluation (Authenticated + Emergency Stop + Rate Limited)
+  router.post(
+    '/evaluate',
+    options.requireVerifiedUser,
+    enforceEmergencyStop,
+    evaluateRateLimit,
+    async (req: Request, res: Response) => {
     try {
       const baseSeed = parseSeed(req.body?.baseSeed, DEFAULT_BASE_SEED);
       const sceneCount = parseBoundedInt(req.body?.sceneCount, 24, 1, 30);
@@ -303,8 +365,13 @@ export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
     }
   });
 
-  // 5. Complete 9-Step Hackathon Demo Flow
-  router.post('/demo', async (req: Request, res: Response) => {
+  // 5. Complete 9-Step Hackathon Demo Flow (Authenticated + Emergency Stop + Rate Limited)
+  router.post(
+    '/demo',
+    options.requireVerifiedUser,
+    enforceEmergencyStop,
+    evaluateRateLimit,
+    async (req: Request, res: Response) => {
     try {
       const baseSeed = parseSeed(req.body?.baseSeed, DEFAULT_BASE_SEED);
       const sceneCount = parseBoundedInt(req.body?.sceneCount, 24, 1, 30);
@@ -417,8 +484,12 @@ export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
     }
   });
 
-  // 6. Export Dataset & Evaluation Reports (JSON, JSONL, RESULTS_JSON, CSV, Markdown Report)
-  router.post('/export', (req: Request, res: Response) => {
+  // 6. Export Dataset & Evaluation Reports (Authenticated + Rate Limited)
+  router.post(
+    '/export',
+    options.requireVerifiedUser,
+    computeRateLimit,
+    (req: Request, res: Response) => {
     const baseSeed = parseSeed(req.body?.baseSeed, DEFAULT_BASE_SEED);
     const sceneCount = parseBoundedInt(req.body?.sceneCount, 24, 1, 30);
     const difficultyMode = parseDifficultyMode(req.body?.difficultyMode);

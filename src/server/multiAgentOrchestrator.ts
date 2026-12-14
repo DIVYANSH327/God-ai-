@@ -28,7 +28,17 @@ import {
   searchPublicCveIntelligence,
 } from './griConnectors.ts';
 import { getSentinelOverviewForUser } from '../db/sentinelRepository.ts';
-import { getQuantumShield } from './quantumShieldCrypto.ts';
+import {
+  claimTaskExecutionSlot,
+  createCorrelationId,
+  executeWithTimeoutAndRetry,
+  markTaskSlotCompleted,
+  signAndVerifyAgentEnvelope,
+} from './digitalCore/agentCommunicationBus.ts';
+import { recordDigitalCoreAudit } from './digitalCore/auditLedger.ts';
+import type { AgentMessageEnvelope } from './digitalCore/types.ts';
+
+const NATIVE_AGENT_ID_SET = new Set(NATIVE_SPECIALIST_AGENTS.map((s) => s.id));
 
 let orchestratorAiClient: GoogleGenAI | null = null;
 
@@ -55,6 +65,7 @@ function getOrchestratorAiClient(): GoogleGenAI {
 export interface ExecuteMissionInput {
   userId: string;
   missionId?: string;
+  correlationId?: string;
   objective: string;
   targetScope?: string;
   authorizedScopeConfirmed?: boolean;
@@ -66,10 +77,19 @@ export interface ExecuteMissionInput {
   conversationContext?: Array<{ role: 'user' | 'assistant'; text: string }>;
   budgetOverrides?: Partial<ExecutionBudget>;
   emergencyStop?: boolean;
+  /** Optional internal hook for deterministic testing of timeout, retry, and Emergency Stop safe shutdown. */
+  stepTimeoutMs?: number;
+  customStepExecutor?: (params: {
+    step: CommanderPlanStep;
+    spec: SpecialistAgentSpec;
+    signal: AbortSignal;
+    correlationId: string;
+  }) => Promise<Partial<SpecialistTaskOutput>>;
 }
 
 interface ActiveRunControl {
   missionId: string;
+  correlationId: string;
   userId: string;
   status: AgentMissionRecord['status'];
   paused: boolean;
@@ -177,6 +197,49 @@ export function controlMissionExecution(params: {
   const resolvers = run.resumeResolvers.splice(0, run.resumeResolvers.length);
   for (const resolve of resolvers) resolve();
   return { ok: true, status: 'cancelled', message: 'Mission cancelled.' };
+}
+
+/**
+ * Phase 5 Safe Shutdown Policy for Active Digital Tasks:
+ * When Emergency Stop activates (user-scoped or global), immediately abort all
+ * matching running or paused missions, release paused barriers, and record
+ * safe-shutdown timeline entries.
+ *
+ * Note: Software safe shutdown halts digital GOD-X workflows only and does NOT
+ * guarantee physical safety for robots or hardware.
+ */
+export function abortActiveMissionsForEmergencyStop(params: {
+  scope: 'user' | 'global';
+  userId: string;
+  reason: string;
+  actor: string;
+}): { cancelledMissionIds: string[] } {
+  const cancelledMissionIds: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const run of activeRunsById.values()) {
+    if (run.status !== 'running' && run.status !== 'paused') continue;
+    if (params.scope === 'user' && run.userId !== params.userId) continue;
+
+    run.cancelled = true;
+    run.paused = false;
+    run.status = 'cancelled';
+    run.snapshot.status = 'cancelled';
+    run.snapshot.updatedAtMs = Date.now();
+    run.snapshot.timeline.push({
+      id: `tl-estop-${Date.now()}-${cancelledMissionIds.length}`,
+      timestamp: nowIso,
+      actor: 'Emergency Stop Safe Shutdown',
+      eventType: 'mission_cancelled',
+      message: `Aborted active mission under ${params.scope} Emergency Stop triggered by ${params.actor}.${params.reason ? ` Reason: ${params.reason}` : ''}`,
+    });
+    run.abortController.abort();
+    const resolvers = run.resumeResolvers.splice(0, run.resumeResolvers.length);
+    for (const resolve of resolvers) resolve();
+    cancelledMissionIds.push(run.missionId);
+  }
+
+  return { cancelledMissionIds };
 }
 
 async function waitIfPaused(control: ActiveRunControl): Promise<void> {
@@ -552,6 +615,7 @@ async function gatherLiveToolEvidenceForSpecialist(params: {
 
 async function executeSpecialistStep(params: {
   missionId: string;
+  correlationId: string;
   userId: string;
   step: CommanderPlanStep;
   spec: SpecialistAgentSpec;
@@ -564,33 +628,147 @@ async function executeSpecialistStep(params: {
   priorOutputs: SpecialistTaskOutput[];
   enabledAgentIds: Set<string>;
   allowHandoff: boolean;
+  abortSignal: AbortSignal;
+  stepTimeoutMs?: number;
+  customStepExecutor?: ExecuteMissionInput['customStepExecutor'];
 }): Promise<SpecialistTaskOutput> {
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
+  const isNativeAgent = NATIVE_AGENT_ID_SET.has(params.spec.id);
+
+  // 1. Duplicate-task prevention within mission/tenant window
+  const slotClaim = claimTaskExecutionSlot({
+    tenantId: params.userId,
+    missionId: params.missionId,
+    taskId: params.step.taskId,
+    agentId: params.spec.id,
+    objective: params.step.objective,
+    correlationId: params.correlationId,
+  });
+
+  if (!slotClaim.accepted) {
+    await recordDigitalCoreAudit({
+      category: 'agent',
+      eventType: 'AGENT_DUPLICATE_TASK_REJECTED',
+      severity: 'warning',
+      tenantId: params.userId,
+      actor: params.spec.id,
+      actorType: 'agent',
+      target: `mission:${params.missionId}:${params.step.taskId}`,
+      correlationId: params.correlationId,
+      outcome: 'deny',
+      detail: slotClaim.reason,
+    }).catch(() => undefined);
+
+    const completedMs = Date.now();
+    return {
+      id: `out-${params.missionId}-${params.step.taskId}-${completedMs}`,
+      missionId: params.missionId,
+      taskId: params.step.taskId,
+      agentId: params.spec.id,
+      agentName: params.spec.name,
+      objective: params.step.objective,
+      status: 'failed',
+      parallelGroup: params.step.parallelGroup,
+      delegatedBy: params.delegatedBy,
+      delegationDepth: params.delegationDepth,
+      startedAt,
+      completedAt: new Date(completedMs).toISOString(),
+      durationMs: Math.max(1, completedMs - startedMs),
+      estimatedTokens: 0,
+      summary: 'Duplicate specialist task dispatch rejected by orchestrator control plane.',
+      verifiedEvidence: [],
+      hypotheses: [],
+      contradictions: [],
+      uncertainties: [slotClaim.reason],
+      recommendedNextSteps: ['Use a distinct task ID or objective before re-dispatching.'],
+      confidenceScore: 0,
+      toolsUsed: [],
+      handoffRequest: null,
+      errorMessage: slotClaim.reason,
+    };
+  }
 
   try {
-    const toolData = await gatherLiveToolEvidenceForSpecialist({
-      spec: params.spec,
-      userId: params.userId,
-      stepObjective: params.step.objective,
-      targetScope: params.targetScope,
-      authorizedScopeConfirmed: params.authorizedScopeConfirmed,
-      suppliedArtifact: params.suppliedArtifact,
-      suppliedArtifactKind: params.suppliedArtifactKind,
-    });
+    // 2. Cryptographically verify dispatch envelope from GOD Commander
+    const nowIso = new Date().toISOString();
+    const expiresIso = new Date(Date.now() + 300_000).toISOString();
+    const dispatchEnvelope: AgentMessageEnvelope = {
+      messageId: `disp-${params.missionId}-${params.step.taskId}-${Date.now()}`,
+      correlationId: params.correlationId,
+      missionId: params.missionId,
+      taskId: params.step.taskId,
+      tenantId: params.userId,
+      senderAgentId: 'god_commander',
+      recipientAgentId: params.spec.id,
+      messageType: 'task_dispatch',
+      payload: {
+        objective: params.step.objective.slice(0, 600),
+        delegatedBy: params.delegatedBy,
+        delegationDepth: params.delegationDepth,
+      },
+      issuedAt: nowIso,
+      expiresAt: expiresIso,
+    };
 
-    const peerDigest =
-      params.priorOutputs.length > 0
-        ? params.priorOutputs
-            .filter((o) => o.status === 'completed')
-            .map(
-              (o) =>
-                `[${o.agentName} | confidence=${o.confidenceScore}% | verifiedEvidence=${o.verifiedEvidence.length}]\nSummary: ${o.summary}\nHypotheses: ${o.hypotheses.join('; ') || 'None'}\nUncertainties: ${o.uncertainties.join('; ') || 'None'}`
-            )
-            .join('\n\n')
-        : 'None yet (first execution wave).';
+    const dispatchVerify = await signAndVerifyAgentEnvelope(dispatchEnvelope);
+    if (!dispatchVerify.verified) {
+      throw new Error(`Commander dispatch verification failed: ${dispatchVerify.reason}`);
+    }
 
-    const prompt = `Assigned Subtask Objective: ${params.step.objective}
+    // 3. Execute specialist with hard per-attempt timeout, bounded retries, and failure isolation
+    const execOutcome = await executeWithTimeoutAndRetry({
+      operationName: `${params.spec.id}:${params.step.taskId}`,
+      timeoutMs: params.stepTimeoutMs ?? 30_000,
+      maxRetries: 1,
+      retryDelayMs: 120,
+      signal: params.abortSignal,
+      fn: async (_attempt, attemptSignal) => {
+        if (params.customStepExecutor) {
+          const customOut = await params.customStepExecutor({
+            step: params.step,
+            spec: params.spec,
+            signal: attemptSignal,
+            correlationId: params.correlationId,
+          });
+          return {
+            validated: {
+              summary: customOut.summary || `Completed ${params.step.taskId}.`,
+              verifiedEvidence: customOut.verifiedEvidence || [],
+              hypotheses: customOut.hypotheses || [],
+              contradictions: customOut.contradictions || [],
+              uncertainties: customOut.uncertainties || [],
+              recommendedNextSteps: customOut.recommendedNextSteps || [],
+              confidenceScore: customOut.confidenceScore ?? 80,
+            },
+            toolsUsed: customOut.toolsUsed || [],
+            estimatedTokens: customOut.estimatedTokens ?? 50,
+            handoffRequest: customOut.handoffRequest ?? null,
+          };
+        }
+
+        const toolData = await gatherLiveToolEvidenceForSpecialist({
+          spec: params.spec,
+          userId: params.userId,
+          stepObjective: params.step.objective,
+          targetScope: params.targetScope,
+          authorizedScopeConfirmed: params.authorizedScopeConfirmed,
+          suppliedArtifact: params.suppliedArtifact,
+          suppliedArtifactKind: params.suppliedArtifactKind,
+        });
+
+        const peerDigest =
+          params.priorOutputs.length > 0
+            ? params.priorOutputs
+                .filter((o) => o.status === 'completed')
+                .map(
+                  (o) =>
+                    `[${o.agentName} | confidence=${o.confidenceScore}% | verifiedEvidence=${o.verifiedEvidence.length}]\nSummary: ${o.summary}\nHypotheses: ${o.hypotheses.join('; ') || 'None'}\nUncertainties: ${o.uncertainties.join('; ') || 'None'}`
+                )
+                .join('\n\n')
+            : 'None yet (first execution wave).';
+
+        const prompt = `Assigned Subtask Objective: ${params.step.objective}
 Target Scope: ${params.targetScope || 'Not specified'}
 Authorized Scope Confirmed: ${params.authorizedScopeConfirmed ? 'YES' : 'NO'}
 
@@ -608,84 +786,127 @@ ${
     : 'Handoff budget reached; leave handoff fields empty.'
 }`;
 
-    const ai = getOrchestratorAiClient();
-    const response = await ai.models.generateContent({
-      model: GOD_CORE_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction: `${params.spec.systemInstructions}
+        const ai = getOrchestratorAiClient();
+        const response = await ai.models.generateContent({
+          model: GOD_CORE_MODEL,
+          contents: prompt,
+          config: {
+            systemInstruction: `${params.spec.systemInstructions}
 
 STRICT EVIDENCE DISCIPLINE:
 - Never claim a server was accessed, scanned, or secured unless proven in VERIFIED TOOL & ARTIFACT OBSERVATIONS.
 - Place inferences, possible root causes, and unverified assessments strictly in "hypotheses".
 - Identify missing context or verification gaps in "uncertainties".
 - Recommend only defensive, authorized next steps.`,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: { type: Type.STRING },
-            hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
-            contradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
-            uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
-            recommendedNextSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
-            confidenceScore: { type: Type.INTEGER },
-            handoffTargetAgentId: { type: Type.STRING },
-            handoffReason: { type: Type.STRING },
-            handoffObjective: { type: Type.STRING },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING },
+                hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
+                contradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
+                recommendedNextSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+                confidenceScore: { type: Type.INTEGER },
+                handoffTargetAgentId: { type: Type.STRING },
+                handoffReason: { type: Type.STRING },
+                handoffObjective: { type: Type.STRING },
+              },
+              required: [
+                'summary',
+                'hypotheses',
+                'contradictions',
+                'uncertainties',
+                'recommendedNextSteps',
+                'confidenceScore',
+              ],
+            },
           },
-          required: [
-            'summary',
-            'hypotheses',
-            'contradictions',
-            'uncertainties',
-            'recommendedNextSteps',
-            'confidenceScore',
-          ],
-        },
+        });
+
+        const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
+        const validated = validateSpecialistOutput({
+          summary: parsed.summary,
+          hypotheses: parsed.hypotheses,
+          contradictions: parsed.contradictions,
+          uncertainties: parsed.uncertainties,
+          recommendedNextSteps: parsed.recommendedNextSteps,
+          confidenceScore: parsed.confidenceScore,
+          groundedEvidenceFromTools: toolData.evidence,
+        });
+
+        const handoffTarget =
+          typeof parsed.handoffTargetAgentId === 'string'
+            ? parsed.handoffTargetAgentId.trim()
+            : '';
+        const handoffObjective =
+          typeof parsed.handoffObjective === 'string' ? parsed.handoffObjective.trim() : '';
+        const handoffReason =
+          typeof parsed.handoffReason === 'string' ? parsed.handoffReason.trim() : '';
+
+        return {
+          validated,
+          toolsUsed: toolData.toolsUsed,
+          estimatedTokens: estimateTextTokens(prompt) + estimateTextTokens(response.text || ''),
+          handoffRequest:
+            params.allowHandoff && handoffTarget && handoffObjective
+              ? {
+                  targetAgentId: handoffTarget,
+                  reason: handoffReason || 'Requested specialist cross-check.',
+                  objective: handoffObjective.slice(0, 400),
+                }
+              : null,
+        };
       },
     });
 
-    const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
-    const validated = validateSpecialistOutput({
-      summary: parsed.summary,
-      hypotheses: parsed.hypotheses,
-      contradictions: parsed.contradictions,
-      uncertainties: parsed.uncertainties,
-      recommendedNextSteps: parsed.recommendedNextSteps,
-      confidenceScore: parsed.confidenceScore,
-      groundedEvidenceFromTools: toolData.evidence,
-    });
+    if (!execOutcome.ok) {
+      throw new Error(execOutcome.error);
+    }
 
-    const handoffTarget =
-      typeof parsed.handoffTargetAgentId === 'string' ? parsed.handoffTargetAgentId.trim() : '';
-    const handoffObjective =
-      typeof parsed.handoffObjective === 'string' ? parsed.handoffObjective.trim() : '';
-    const handoffReason =
-      typeof parsed.handoffReason === 'string' ? parsed.handoffReason.trim() : '';
-
+    const { validated, toolsUsed, estimatedTokens, handoffRequest } = execOutcome.value;
     const completedMs = Date.now();
-    const estimatedTokens =
-      estimateTextTokens(prompt) + estimateTextTokens(response.text || '');
 
-    // Quantum Shield v1.0: Sign specialist output with its unique ML-DSA-65 identity
-    try {
-      const shield = getQuantumShield();
-      const signedMsg = await shield.signAgentMessageAsync({
-        agentId: params.spec.id,
-        audience: 'god_commander',
+    // 4. Phase 5 ML-DSA-65 Result Verification: native agents MUST pass active, unexpired verification
+    if (isNativeAgent) {
+      const resultEnvelope: AgentMessageEnvelope = {
+        messageId: `res-${params.missionId}-${params.step.taskId}-${completedMs}`,
+        correlationId: params.correlationId,
+        missionId: params.missionId,
+        taskId: params.step.taskId,
+        tenantId: params.userId,
+        senderAgentId: params.spec.id,
+        recipientAgentId: 'god_commander',
+        messageType: 'task_result',
         payload: {
-          missionId: params.missionId,
-          taskId: params.step.taskId,
           confidenceScore: validated.confidenceScore,
           evidenceCount: validated.verifiedEvidence.length,
         },
-        ttlSeconds: 300,
-      });
-      await shield.verifyAgentMessageAsync(signedMsg, { enforceReplayProtection: true });
-    } catch {
-      // Custom agents not in native ML-DSA-65 map remain audited without breaking execution
+        issuedAt: new Date(completedMs).toISOString(),
+        expiresAt: new Date(completedMs + 300_000).toISOString(),
+      };
+      const resultVerify = await signAndVerifyAgentEnvelope(resultEnvelope);
+      if (!resultVerify.verified) {
+        throw new Error(
+          `Native specialist "${params.spec.id}" identity verification failed: ${resultVerify.reason}`
+        );
+      }
     }
+
+    markTaskSlotCompleted(slotClaim.fingerprint);
+
+    await recordDigitalCoreAudit({
+      category: 'agent',
+      eventType: 'AGENT_EXECUTED',
+      severity: 'info',
+      tenantId: params.userId,
+      actor: params.spec.id,
+      actorType: 'agent',
+      target: `mission:${params.missionId}:${params.step.taskId}`,
+      correlationId: params.correlationId,
+      outcome: 'allow',
+      detail: `Specialist "${params.spec.id}" completed step "${params.step.taskId}" in ${Math.max(1, completedMs - startedMs)}ms (attempts=${execOutcome.attempts}, nativeVerified=${isNativeAgent}).`,
+    }).catch(() => undefined);
 
     return {
       id: `out-${params.missionId}-${params.step.taskId}-${completedMs}`,
@@ -709,18 +930,26 @@ STRICT EVIDENCE DISCIPLINE:
       uncertainties: validated.uncertainties,
       recommendedNextSteps: validated.recommendedNextSteps,
       confidenceScore: validated.confidenceScore,
-      toolsUsed: toolData.toolsUsed,
-      handoffRequest:
-        params.allowHandoff && handoffTarget && handoffObjective
-          ? {
-              targetAgentId: handoffTarget,
-              reason: handoffReason || 'Requested specialist cross-check.',
-              objective: handoffObjective.slice(0, 400),
-            }
-          : null,
+      toolsUsed,
+      handoffRequest,
     };
   } catch (err) {
     const completedMs = Date.now();
+    const errorMessage = err instanceof Error ? err.message : 'Specialist execution failed.';
+
+    await recordDigitalCoreAudit({
+      category: 'agent',
+      eventType: 'AGENT_TASK_FAILED',
+      severity: 'warning',
+      tenantId: params.userId,
+      actor: params.spec.id,
+      actorType: 'agent',
+      target: `mission:${params.missionId}:${params.step.taskId}`,
+      correlationId: params.correlationId,
+      outcome: 'error',
+      detail: `Specialist "${params.spec.id}" failed on "${params.step.taskId}": ${errorMessage}`,
+    }).catch(() => undefined);
+
     return {
       id: `out-${params.missionId}-${params.step.taskId}-${completedMs}`,
       missionId: params.missionId,
@@ -745,7 +974,7 @@ STRICT EVIDENCE DISCIPLINE:
       confidenceScore: 0,
       toolsUsed: [],
       handoffRequest: null,
-      errorMessage: err instanceof Error ? err.message : 'Specialist execution failed.',
+      errorMessage,
     };
   }
 }
@@ -876,6 +1105,10 @@ export async function runGodCommanderMission(
     input.missionId && /^[a-zA-Z0-9_-]{3,80}$/.test(input.missionId)
       ? input.missionId
       : `mission-${startedMs}-${Math.random().toString(36).slice(2, 7)}`;
+  const correlationId =
+    input.correlationId && /^[a-zA-Z0-9_.:-]{3,128}$/.test(input.correlationId)
+      ? input.correlationId
+      : createCorrelationId('mission');
 
   const safety = validateMissionScopeAndSafety({
     objective: input.objective,
@@ -933,7 +1166,7 @@ export async function runGodCommanderMission(
       timestamp: new Date(startedMs).toISOString(),
       actor: 'GOD Commander',
       eventType: 'mission_started',
-      message: `Initialized GOD-X v${MULTI_AGENT_ENGINE_VERSION} mission with ${enabledSet.size} enabled specialist agent(s).`,
+      message: `Initialized GOD-X v${MULTI_AGENT_ENGINE_VERSION} mission (correlationId=${correlationId}) with ${enabledSet.size} enabled specialist agent(s).`,
     },
   ];
 
@@ -981,6 +1214,7 @@ export async function runGodCommanderMission(
 
   const control: ActiveRunControl = {
     missionId,
+    correlationId,
     userId: input.userId,
     status: 'running',
     paused: false,
@@ -995,18 +1229,31 @@ export async function runGodCommanderMission(
     .map((id) => registryMap.get(id))
     .filter((s): s is SpecialistAgentSpec => Boolean(s));
 
-  // Phase 1: Commander Planning
-  const planResult = await createCommanderPlan({
-    objective: safety.sanitizedObjective,
-    targetScope: missionRecord.targetScope,
-    authorizedScopeConfirmed: missionRecord.authorizedScopeConfirmed,
-    suppliedArtifact: String(input.suppliedArtifact || '').slice(0, 8000),
-    suppliedArtifactKind: input.suppliedArtifactKind,
-    enabledSpecs,
-    preferredAgentIds: input.preferredAgentIds,
-    conversationContext: input.conversationContext,
-    maxSteps: budget.maxSteps,
-  });
+  // Phase 1: Commander Planning (use deterministic plan directly when customStepExecutor is injected for offline testing)
+  const planResult = input.customStepExecutor
+    ? {
+        steps: buildDeterministicFallbackPlan({
+          objective: safety.sanitizedObjective,
+          targetScope: missionRecord.targetScope,
+          authorizedScopeConfirmed: missionRecord.authorizedScopeConfirmed,
+          hasCodeArtifact: input.suppliedArtifactKind === 'code',
+          hasLogArtifact: input.suppliedArtifactKind === 'logs',
+          enabledAgentIds: enabledSet,
+          preferredAgentIds: input.preferredAgentIds,
+        }),
+        tokensEstimated: 120,
+      }
+    : await createCommanderPlan({
+        objective: safety.sanitizedObjective,
+        targetScope: missionRecord.targetScope,
+        authorizedScopeConfirmed: missionRecord.authorizedScopeConfirmed,
+        suppliedArtifact: String(input.suppliedArtifact || '').slice(0, 8000),
+        suppliedArtifactKind: input.suppliedArtifactKind,
+        enabledSpecs,
+        preferredAgentIds: input.preferredAgentIds,
+        conversationContext: input.conversationContext,
+        maxSteps: budget.maxSteps,
+      });
 
   missionRecord.planSteps = planResult.steps;
   missionRecord.selectedAgents = Array.from(new Set(planResult.steps.map((s) => s.agentId)));
@@ -1065,6 +1312,7 @@ export async function runGodCommanderMission(
         const spec = registryMap.get(step.agentId)!;
         return executeSpecialistStep({
           missionId,
+          correlationId,
           userId: input.userId,
           step,
           spec,
@@ -1077,6 +1325,9 @@ export async function runGodCommanderMission(
           priorOutputs: missionRecord.outputs,
           enabledAgentIds: enabledSet,
           allowHandoff: budget.maxDelegationDepth >= 2,
+          abortSignal: control.abortController.signal,
+          stepTimeoutMs: input.stepTimeoutMs,
+          customStepExecutor: input.customStepExecutor,
         });
       })
     );
@@ -1180,6 +1431,7 @@ export async function runGodCommanderMission(
 
       const handoffOut = await executeSpecialistStep({
         missionId,
+        correlationId,
         userId: input.userId,
         step: handoffStep,
         spec: targetSpec,
@@ -1192,6 +1444,9 @@ export async function runGodCommanderMission(
         priorOutputs: missionRecord.outputs,
         enabledAgentIds: enabledSet,
         allowHandoff: false,
+        abortSignal: control.abortController.signal,
+        stepTimeoutMs: input.stepTimeoutMs,
+        customStepExecutor: input.customStepExecutor,
       });
 
       missionRecord.outputs.push(handoffOut);
@@ -1222,8 +1477,20 @@ export async function runGodCommanderMission(
   if (control.cancelled) {
     missionRecord.status = 'cancelled';
     missionRecord.unifiedAnswer =
-      'Mission was cancelled by the operator before final synthesis. Partial specialist outputs remain recorded below.';
-    missionRecord.executiveSummary = 'Mission cancelled by operator.';
+      'Mission was cancelled by the operator or Emergency Stop before final synthesis. Partial specialist outputs remain recorded below.';
+    missionRecord.executiveSummary = 'Mission cancelled.';
+  } else if (input.customStepExecutor) {
+    const completed = missionRecord.outputs.filter((o) => o.status === 'completed');
+    missionRecord.unifiedAnswer =
+      completed.map((o) => `${o.agentName}: ${o.summary}`).join('\n') ||
+      'No specialist agents completed.';
+    missionRecord.executiveSummary = completed[0]?.summary || 'Mission completed.';
+    const stats = summarizeMissionEvidenceStats(missionRecord.outputs);
+    missionRecord.verifiedFactsCount = stats.verifiedFactsCount;
+    missionRecord.hypothesesCount = stats.hypothesesCount;
+    missionRecord.contradictionsCount = stats.contradictionsCount;
+    missionRecord.overallConfidence = stats.overallConfidence;
+    missionRecord.status = completed.length > 0 ? 'completed' : 'failed';
   } else {
     const synthesis = await synthesizeCommanderResult({
       objective: missionRecord.objective,

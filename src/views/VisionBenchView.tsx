@@ -21,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { LiveCameraVisionPanel } from '../components/LiveCameraVisionPanel';
+import { useGodWorkspace } from '../context/GodWorkspaceContext';
 import {
   ALL_QUESTION_CATEGORIES,
   QUESTION_CATEGORY_LABELS,
@@ -100,7 +101,57 @@ function buildSceneImageUrl(scene: WarehouseSceneMetadata): string {
   return `/api/visionbench/scenes/${encodeURIComponent(scene.sceneId)}/image.png?${params.toString()}`;
 }
 
+const AuthenticatedSceneImage: React.FC<{
+  scene: WarehouseSceneMetadata;
+  getIdToken: () => Promise<string | null>;
+  alt: string;
+  className?: string;
+}> = ({ scene, getIdToken, alt, className }) => {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const url = buildSceneImageUrl(scene);
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    (async () => {
+      const token = await getIdToken();
+      if (!active || !token) return;
+      try {
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!active || !res.ok) return;
+        const blob = await res.blob();
+        if (!active) return;
+        createdUrl = URL.createObjectURL(blob);
+        setObjectUrl(createdUrl);
+      } catch {
+        // Ignore transient image load errors
+      }
+    })();
+    return () => {
+      active = false;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [url, getIdToken]);
+
+  if (!objectUrl) {
+    return (
+      <div
+        className={`${className ?? 'w-full rounded-lg border border-white/[0.08]'} aspect-[4/3] bg-[#0b0f18] flex items-center justify-center text-xs font-mono text-slate-500`}
+      >
+        Loading scene {scene.sceneId}…
+      </div>
+    );
+  }
+
+  return <img src={objectUrl} alt={alt} className={className} />;
+};
+
 export const VisionBenchView: React.FC = () => {
+  const { firebaseUser, signInWithGoogle } = useGodWorkspace();
   const [activeTab, setActiveTab] = useState<DashboardTab>('live_camera');
   const [baseSeedInput, setBaseSeedInput] = useState<string>('20261206');
   const [sceneCountInput, setSceneCountInput] = useState<number>(24);
@@ -127,40 +178,66 @@ export const VisionBenchView: React.FC = () => {
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  const getIdToken = useCallback(async (): Promise<string | null> => {
+    if (!firebaseUser) return null;
+    try {
+      return await firebaseUser.getIdToken();
+    } catch {
+      return null;
+    }
+  }, [firebaseUser]);
+
+  const requireAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const token = await getIdToken();
+    if (!token) {
+      throw new Error('Sign in with Google to run VisionBench compute and model evaluation.');
+    }
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+  }, [getIdToken]);
+
   const loadStatusAndDataset = useCallback(async () => {
     setLoadingInit(true);
     setErrorBanner(null);
     try {
-      const [statusRes, genRes] = await Promise.all([
-        fetch('/api/visionbench/status'),
-        fetch('/api/visionbench/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ baseSeed: 20261206, sceneCount: 24 }),
-        }),
-      ]);
-      if (!statusRes.ok || !genRes.ok) {
+      const statusRes = await fetch('/api/visionbench/status');
+      if (!statusRes.ok) {
         throw new Error('Failed to initialize VisionBench API.');
       }
       const statusData = await statusRes.json();
-      const genData = await genRes.json();
-
       setAdapters(statusData.adapters ?? []);
       setHistory(statusData.experimentHistory ?? []);
-      setDataset(genData.dataset);
-      if (genData.dataset?.scenes?.[0]) {
-        setSelectedSceneId(genData.dataset.scenes[0].sceneId);
-      }
       const gemini = (statusData.adapters ?? []).find(
         (a: AdapterInfo) => a.id === 'gemini-4-hydrogen' && a.available
       );
       setSelectedAdapterId(gemini ? gemini.id : 'offline-test-harness');
+
+      const token = await getIdToken();
+      if (token) {
+        const genRes = await fetch('/api/visionbench/generate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ baseSeed: 20261206, sceneCount: 24 }),
+        });
+        if (genRes.ok) {
+          const genData = await genRes.json();
+          setDataset(genData.dataset);
+          if (genData.dataset?.scenes?.[0]) {
+            setSelectedSceneId(genData.dataset.scenes[0].sceneId);
+          }
+        }
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Unable to reach VisionBench API.');
     } finally {
       setLoadingInit(false);
     }
-  }, []);
+  }, [getIdToken]);
 
   useEffect(() => {
     void loadStatusAndDataset();
@@ -175,9 +252,10 @@ export const VisionBenchView: React.FC = () => {
     setRunningGenerate(true);
     setErrorBanner(null);
     try {
+      const headers = await requireAuthHeaders();
       const res = await fetch('/api/visionbench/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           baseSeed: parsedSeed,
           sceneCount: sceneCountInput,
@@ -203,9 +281,10 @@ export const VisionBenchView: React.FC = () => {
     setErrorBanner(null);
     const chosenAdapter = overrideAdapterId ?? selectedAdapterId;
     try {
+      const headers = await requireAuthHeaders();
       const res = await fetch('/api/visionbench/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           baseSeed: parsedSeed,
           sceneCount: sceneCountInput,
@@ -239,9 +318,10 @@ export const VisionBenchView: React.FC = () => {
     setRunningDemo(true);
     setErrorBanner(null);
     try {
+      const headers = await requireAuthHeaders();
       const res = await fetch('/api/visionbench/demo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           baseSeed: parsedSeed,
           sceneCount: Math.max(12, sceneCountInput),
@@ -276,9 +356,10 @@ export const VisionBenchView: React.FC = () => {
     setExportBusy(format);
     setErrorBanner(null);
     try {
+      const headers = await requireAuthHeaders();
       const res = await fetch('/api/visionbench/export', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           baseSeed: dataset?.baseSeed ?? parsedSeed,
           sceneCount: dataset?.sceneCount ?? sceneCountInput,
@@ -313,6 +394,33 @@ export const VisionBenchView: React.FC = () => {
       setErrorBanner(err instanceof Error ? err.message : 'Export download failed.');
     } finally {
       setExportBusy(null);
+    }
+  };
+
+  const handleDownloadScenePng = async (scene: WarehouseSceneMetadata) => {
+    setErrorBanner(null);
+    try {
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error('Sign in with Google to download rendered VisionBench PNG scenes.');
+      }
+      const res = await fetch(buildSceneImageUrl(scene), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        throw new Error(`PNG download failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = scene.imageFilename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'PNG download failed.');
     }
   };
 
@@ -500,6 +608,22 @@ export const VisionBenchView: React.FC = () => {
               )}
             </span>
           </div>
+
+          {!firebaseUser && (
+            <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 px-4 py-3 text-xs sm:text-sm text-cyan-100 flex flex-wrap items-center justify-between gap-3">
+              <span>
+                Sign in with Google to generate synthetic benchmark scenes, render PNGs, run live
+                Gemini evaluations, and export reproducible datasets.
+              </span>
+              <button
+                type="button"
+                onClick={signInWithGoogle}
+                className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Sign in with Google
+              </button>
+            </div>
+          )}
 
           {errorBanner && (
             <div
@@ -740,8 +864,9 @@ export const VisionBenchView: React.FC = () => {
                   </button>
                 </div>
                 <div className="bg-[#090b10] p-3">
-                  <img
-                    src={buildSceneImageUrl(activeScene)}
+                  <AuthenticatedSceneImage
+                    scene={activeScene}
+                    getIdToken={getIdToken}
                     alt={`Warehouse robotics synthetic benchmark scene ${activeScene.sceneId}`}
                     className="w-full h-auto rounded-lg border border-white/[0.08]"
                   />
@@ -899,21 +1024,22 @@ export const VisionBenchView: React.FC = () => {
                       <Layers className="w-3.5 h-3.5" />
                       <span>{showOverlay ? 'Hide BBox Overlay' : 'Show BBox Overlay'}</span>
                     </button>
-                    <a
-                      href={buildSceneImageUrl(activeScene)}
-                      download={activeScene.imageFilename}
-                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg text-xs font-medium bg-[#090b10] border border-white/[0.1] text-slate-300 hover:text-white whitespace-nowrap"
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadScenePng(activeScene)}
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg text-xs font-medium bg-[#090b10] border border-white/[0.1] text-slate-300 hover:text-white whitespace-nowrap cursor-pointer"
                     >
                       <ImageIcon className="w-3.5 h-3.5" />
                       <span>PNG</span>
-                    </a>
+                    </button>
                   </div>
                 </div>
 
                 <div className="p-3 bg-[#090b10]">
                   <div className="relative w-full overflow-hidden rounded-lg border border-white/[0.08]">
-                    <img
-                      src={buildSceneImageUrl(activeScene)}
+                    <AuthenticatedSceneImage
+                      scene={activeScene}
+                      getIdToken={getIdToken}
                       alt={`Rendered synthetic scene ${activeScene.sceneId}`}
                       className="block w-full h-auto"
                     />
@@ -1424,8 +1550,9 @@ export const VisionBenchView: React.FC = () => {
                         <div className="p-4 grid grid-cols-1 sm:grid-cols-12 gap-4 flex-1">
                           {scene && (
                             <div className="sm:col-span-5">
-                              <img
-                                src={buildSceneImageUrl(scene)}
+                              <AuthenticatedSceneImage
+                                scene={scene}
+                                getIdToken={getIdToken}
                                 alt={`Failure case scene ${scene.sceneId}`}
                                 className="w-full h-auto rounded-lg border border-white/[0.08]"
                               />

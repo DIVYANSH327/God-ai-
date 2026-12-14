@@ -28,6 +28,16 @@ import {
   type SentinelServiceStatus,
 } from '../shared/sentinelTypes.ts';
 
+export class SentinelTenantConflictError extends Error {
+  readonly statusCode = 403;
+  readonly code = 'SENTINEL_TENANT_CONFLICT';
+
+  constructor(message = 'Cross-tenant Sentinel resource modification is forbidden.') {
+    super(message);
+    this.name = 'SentinelTenantConflictError';
+  }
+}
+
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -367,21 +377,6 @@ export async function enrollAgentWithToken(input: {
   try {
     const tokenHash = sha256Hex(input.enrollmentToken.trim());
     const now = new Date();
-    const [tok] = await db
-      .select()
-      .from(sentinelEnrollmentTokens)
-      .where(
-        and(
-          eq(sentinelEnrollmentTokens.tokenHash, tokenHash),
-          isNull(sentinelEnrollmentTokens.usedAt),
-          isNull(sentinelEnrollmentTokens.revokedAt),
-          gte(sentinelEnrollmentTokens.expiresAt, now)
-        )
-      )
-      .limit(1);
-
-    if (!tok) return null;
-
     const agentId = `srv-${crypto.randomUUID().slice(0, 10)}`;
     const deviceToken = `gsdev_${crypto.randomBytes(28).toString('hex')}`;
     const deviceTokenHash = sha256Hex(deviceToken);
@@ -390,50 +385,71 @@ export async function enrollAgentWithToken(input: {
       ...(input.resourceLimits || {}),
     };
 
-    const [agentRow] = await db
-      .insert(sentinelAgents)
-      .values({
-        id: agentId,
-        userId: tok.userId,
-        hostname: input.hostname.trim().slice(0, 96) || 'authorized-server',
-        region: (input.region || tok.region || 'asia-southeast1').trim().slice(0, 48),
-        ipAddress: input.ipAddress.trim().slice(0, 64) || '127.0.0.1',
-        osType: input.osType === 'windows' ? 'windows' : 'linux',
-        osVersion: input.osVersion.trim().slice(0, 96) || 'Linux 6.x',
-        agentVersion: input.agentVersion.trim().slice(0, 32) || SENTINEL_VERSION,
-        targetVersion: SENTINEL_VERSION,
-        status: 'online',
-        deviceTokenHash,
-        cpuPercent: 0,
-        ramPercent: 0,
-        diskPercent: 0,
-        uptimeSec: 0,
-        servicesJson: JSON.stringify([]),
-        resourceLimitsJson: JSON.stringify(mergedLimits),
-        tagsJson: JSON.stringify((input.tags || []).slice(0, 8)),
-        lastHeartbeatAt: now,
-      })
-      .returning();
+    const enrolled = await db.transaction(async (tx) => {
+      // Atomic single-statement claim: PostgreSQL row lock prevents concurrent reuse
+      const [claimedTok] = await tx
+        .update(sentinelEnrollmentTokens)
+        .set({ usedAt: now, usedByAgentId: agentId })
+        .where(
+          and(
+            eq(sentinelEnrollmentTokens.tokenHash, tokenHash),
+            isNull(sentinelEnrollmentTokens.usedAt),
+            isNull(sentinelEnrollmentTokens.revokedAt),
+            gte(sentinelEnrollmentTokens.expiresAt, now)
+          )
+        )
+        .returning();
 
-    await db
-      .update(sentinelEnrollmentTokens)
-      .set({ usedAt: now, usedByAgentId: agentId })
-      .where(eq(sentinelEnrollmentTokens.id, tok.id));
+      if (!claimedTok) {
+        return null;
+      }
 
-    await appendSentinelAuditLog({
-      userId: tok.userId,
-      action: 'AGENT_ENROLLED',
-      actor: `agent:${agentRow.hostname}`,
-      targetId: agentId,
-      severity: 'info',
-      details: `Enrolled authorized ${agentRow.osType} Sentinel agent ${agentRow.hostname} (${agentRow.ipAddress}) in ${agentRow.region} via token ${tok.tokenPrefix}...`,
+      const [agentRow] = await tx
+        .insert(sentinelAgents)
+        .values({
+          id: agentId,
+          userId: claimedTok.userId,
+          hostname: input.hostname.trim().slice(0, 96) || 'authorized-server',
+          region: (input.region || claimedTok.region || 'asia-southeast1').trim().slice(0, 48),
+          ipAddress: input.ipAddress.trim().slice(0, 64) || '127.0.0.1',
+          osType: input.osType === 'windows' ? 'windows' : 'linux',
+          osVersion: input.osVersion.trim().slice(0, 96) || 'Linux 6.x',
+          agentVersion: input.agentVersion.trim().slice(0, 32) || SENTINEL_VERSION,
+          targetVersion: SENTINEL_VERSION,
+          status: 'online',
+          deviceTokenHash,
+          cpuPercent: 0,
+          ramPercent: 0,
+          diskPercent: 0,
+          uptimeSec: 0,
+          servicesJson: JSON.stringify([]),
+          resourceLimitsJson: JSON.stringify(mergedLimits),
+          tagsJson: JSON.stringify((input.tags || []).slice(0, 8)),
+          lastHeartbeatAt: now,
+        })
+        .returning();
+
+      await tx.insert(sentinelAuditLogs).values({
+        id: `saud-${crypto.randomUUID().slice(0, 12)}`,
+        userId: claimedTok.userId,
+        action: 'AGENT_ENROLLED',
+        actor: `agent:${agentRow.hostname}`.slice(0, 120),
+        targetId: agentId,
+        severity: 'info',
+        details: `Enrolled authorized ${agentRow.osType} Sentinel agent ${agentRow.hostname} (${agentRow.ipAddress}) in ${agentRow.region} via token ${claimedTok.tokenPrefix}...`.slice(
+          0,
+          600
+        ),
+      });
+
+      return {
+        agent: mapAgentRow(agentRow),
+        deviceToken,
+        userId: claimedTok.userId,
+      };
     });
 
-    return {
-      agent: mapAgentRow(agentRow),
-      deviceToken,
-      userId: tok.userId,
-    };
+    return enrolled;
   } catch (error) {
     console.error('Enroll agent failed:', error);
     throw new Error('Agent enrollment failed.', { cause: error });
@@ -704,55 +720,148 @@ export async function createOrUpdateSentinelIncident(
   incident: Omit<SentinelIncidentRecord, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }
 ): Promise<SentinelIncidentRecord> {
   try {
-    const id = incident.id || `sinc-${crypto.randomUUID().slice(0, 10)}`;
+    const requestedId = incident.id?.trim() || '';
+    const id = requestedId || `sinc-${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date();
-    const [row] = await db
-      .insert(sentinelIncidents)
-      .values({
-        id,
-        userId,
-        title: incident.title.slice(0, 180),
-        severity: incident.severity,
-        status: incident.status,
-        region: incident.region.slice(0, 64),
-        correlationType: incident.correlationType,
-        affectedAgentIdsJson: JSON.stringify(incident.affectedAgentIds),
-        evidenceEventIdsJson: JSON.stringify(incident.evidenceEventIds),
-        mitreTechniquesJson: JSON.stringify(incident.mitreTechniques),
-        hypothesesJson: encodeHypothesesEnvelope(incident),
-        timelineJson: JSON.stringify(incident.timeline),
-        investigationReport: incident.investigationReport,
-        confidenceScore: Math.max(0, Math.min(100, Math.round(incident.confidenceScore))),
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: sentinelIncidents.id,
-        set: {
-          title: incident.title.slice(0, 180),
+    const boundedTitle = incident.title.slice(0, 180);
+    const boundedRegion = incident.region.slice(0, 64);
+    const boundedConfidence = Math.max(0, Math.min(100, Math.round(incident.confidenceScore)));
+    const encodedHypotheses = encodeHypothesesEnvelope(incident);
+    const serializedMitre = JSON.stringify(incident.mitreTechniques);
+    const serializedTimeline = JSON.stringify(incident.timeline);
+
+    const savedRow = await db.transaction(async (tx) => {
+      if (requestedId) {
+        // 1. Attempt strict tenant-owned UPDATE first (never overwrites another tenant's row)
+        const [updated] = await tx
+          .update(sentinelIncidents)
+          .set({
+            title: boundedTitle,
+            severity: incident.severity,
+            status: incident.status,
+            mitreTechniquesJson: serializedMitre,
+            hypothesesJson: encodedHypotheses,
+            timelineJson: serializedTimeline,
+            investigationReport: incident.investigationReport,
+            confidenceScore: boundedConfidence,
+            updatedAt: now,
+          })
+          .where(and(eq(sentinelIncidents.id, id), eq(sentinelIncidents.userId, userId)))
+          .returning();
+
+        if (updated) {
+          await tx.insert(sentinelAuditLogs).values({
+            id: `saud-${crypto.randomUUID().slice(0, 12)}`,
+            userId,
+            action: 'INCIDENT_INVESTIGATION_UPDATED',
+            actor: actor.slice(0, 120),
+            targetId: id,
+            severity: incident.severity === 'critical' ? 'critical' : 'warning',
+            details: `${boundedTitle} (${incident.severity}, ${incident.mitreTechniques.length} MITRE mappings).`.slice(
+              0,
+              600
+            ),
+          });
+          return updated;
+        }
+
+        // 2. Check if the requested incident ID belongs to a different tenant
+        const [existingOwner] = await tx
+          .select({ userId: sentinelIncidents.userId })
+          .from(sentinelIncidents)
+          .where(eq(sentinelIncidents.id, id))
+          .limit(1);
+
+        if (existingOwner && existingOwner.userId !== userId) {
+          throw new SentinelTenantConflictError(
+            `Access denied: incident "${id}" belongs to another tenant.`
+          );
+        }
+      }
+
+      // 3. Insert new incident with conflict protection (never overwrites existing primary key)
+      const [inserted] = await tx
+        .insert(sentinelIncidents)
+        .values({
+          id,
+          userId,
+          title: boundedTitle,
           severity: incident.severity,
           status: incident.status,
-          mitreTechniquesJson: JSON.stringify(incident.mitreTechniques),
-          hypothesesJson: encodeHypothesesEnvelope(incident),
-          timelineJson: JSON.stringify(incident.timeline),
+          region: boundedRegion,
+          correlationType: incident.correlationType,
+          affectedAgentIdsJson: JSON.stringify(incident.affectedAgentIds),
+          evidenceEventIdsJson: JSON.stringify(incident.evidenceEventIds),
+          mitreTechniquesJson: serializedMitre,
+          hypothesesJson: encodedHypotheses,
+          timelineJson: serializedTimeline,
           investigationReport: incident.investigationReport,
-          confidenceScore: Math.max(0, Math.min(100, Math.round(incident.confidenceScore))),
+          confidenceScore: boundedConfidence,
+          createdAt: now,
           updatedAt: now,
-        },
-      })
-      .returning();
+        })
+        .onConflictDoNothing({ target: sentinelIncidents.id })
+        .returning();
 
-    await appendSentinelAuditLog({
-      userId,
-      action: incident.id ? 'INCIDENT_INVESTIGATION_UPDATED' : 'INCIDENT_CREATED',
-      actor,
-      targetId: id,
-      severity: incident.severity === 'critical' ? 'critical' : 'warning',
-      details: `${incident.title} (${incident.severity}, ${incident.mitreTechniques.length} MITRE mappings).`,
+      if (!inserted) {
+        // Concurrent conflict on primary key — verify ownership without leaking other tenant's data
+        const [conflictOwner] = await tx
+          .select({ userId: sentinelIncidents.userId })
+          .from(sentinelIncidents)
+          .where(eq(sentinelIncidents.id, id))
+          .limit(1);
+
+        if (!conflictOwner || conflictOwner.userId !== userId) {
+          throw new SentinelTenantConflictError(
+            `Access denied: incident "${id}" conflicts with a record owned by another tenant.`
+          );
+        }
+
+        const [reUpdated] = await tx
+          .update(sentinelIncidents)
+          .set({
+            title: boundedTitle,
+            severity: incident.severity,
+            status: incident.status,
+            mitreTechniquesJson: serializedMitre,
+            hypothesesJson: encodedHypotheses,
+            timelineJson: serializedTimeline,
+            investigationReport: incident.investigationReport,
+            confidenceScore: boundedConfidence,
+            updatedAt: now,
+          })
+          .where(and(eq(sentinelIncidents.id, id), eq(sentinelIncidents.userId, userId)))
+          .returning();
+
+        if (!reUpdated) {
+          throw new SentinelTenantConflictError(
+            `Access denied: incident "${id}" could not be updated under tenant ownership.`
+          );
+        }
+        return reUpdated;
+      }
+
+      await tx.insert(sentinelAuditLogs).values({
+        id: `saud-${crypto.randomUUID().slice(0, 12)}`,
+        userId,
+        action: 'INCIDENT_CREATED',
+        actor: actor.slice(0, 120),
+        targetId: id,
+        severity: incident.severity === 'critical' ? 'critical' : 'warning',
+        details: `${boundedTitle} (${incident.severity}, ${incident.mitreTechniques.length} MITRE mappings).`.slice(
+          0,
+          600
+        ),
+      });
+
+      return inserted;
     });
 
-    return mapIncidentRow(row);
+    return mapIncidentRow(savedRow);
   } catch (error) {
+    if (error instanceof SentinelTenantConflictError) {
+      throw error;
+    }
     console.error('Save sentinel incident failed:', error);
     throw new Error('Failed to store incident record.', { cause: error });
   }
@@ -808,53 +917,54 @@ export async function decideHumanApprovalAction(input: {
   decisionNote?: string;
 }): Promise<SentinelApprovalActionRecord | null> {
   try {
-    const [existing] = await db
-      .select()
-      .from(sentinelApprovalActions)
-      .where(
-        and(
-          eq(sentinelApprovalActions.id, input.actionId),
-          eq(sentinelApprovalActions.userId, input.userId)
-        )
-      )
-      .limit(1);
-
-    if (!existing || existing.status !== 'pending_approval') return null;
-
-    const [updated] = await db
-      .update(sentinelApprovalActions)
-      .set({
-        status: input.decision,
-        decidedBy: input.decidedBy.slice(0, 120),
-        decisionNote: (input.decisionNote || '').slice(0, 320),
-        decidedAt: new Date(),
-      })
-      .where(eq(sentinelApprovalActions.id, input.actionId))
-      .returning();
-
-    // If operator explicitly approved isolating the server, reflect isolated containment state
-    if (input.decision === 'approved' && existing.actionType === 'isolate_server') {
-      await db
-        .update(sentinelAgents)
-        .set({ status: 'isolated' })
+    return await db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(sentinelApprovalActions)
+        .set({
+          status: input.decision,
+          decidedBy: input.decidedBy.slice(0, 120),
+          decisionNote: (input.decisionNote || '').slice(0, 320),
+          decidedAt: new Date(),
+        })
         .where(
-          and(eq(sentinelAgents.id, existing.agentId), eq(sentinelAgents.userId, input.userId))
-        );
-    }
+          and(
+            eq(sentinelApprovalActions.id, input.actionId),
+            eq(sentinelApprovalActions.userId, input.userId),
+            eq(sentinelApprovalActions.status, 'pending_approval')
+          )
+        )
+        .returning();
 
-    await appendSentinelAuditLog({
-      userId: input.userId,
-      action:
-        input.decision === 'approved'
-          ? 'DEFENSIVE_ACTION_APPROVED'
-          : 'DEFENSIVE_ACTION_REJECTED',
-      actor: input.decidedBy,
-      targetId: input.actionId,
-      severity: input.decision === 'approved' ? 'critical' : 'info',
-      details: `Operator ${input.decision} ${existing.actionType} on ${existing.agentId} (${existing.targetDetail}). Note: ${input.decisionNote || 'none'}`,
+      if (!updated) return null;
+
+      // If operator explicitly approved isolating the server, reflect isolated containment state
+      if (input.decision === 'approved' && updated.actionType === 'isolate_server') {
+        await tx
+          .update(sentinelAgents)
+          .set({ status: 'isolated' })
+          .where(
+            and(eq(sentinelAgents.id, updated.agentId), eq(sentinelAgents.userId, input.userId))
+          );
+      }
+
+      await tx.insert(sentinelAuditLogs).values({
+        id: `saud-${crypto.randomUUID().slice(0, 12)}`,
+        userId: input.userId,
+        action:
+          input.decision === 'approved'
+            ? 'DEFENSIVE_ACTION_APPROVED'
+            : 'DEFENSIVE_ACTION_REJECTED',
+        actor: input.decidedBy.slice(0, 120),
+        targetId: input.actionId,
+        severity: input.decision === 'approved' ? 'critical' : 'info',
+        details: `Operator ${input.decision} ${updated.actionType} on ${updated.agentId} (${updated.targetDetail}). Note: ${input.decisionNote || 'none'}`.slice(
+          0,
+          600
+        ),
+      });
+
+      return mapApprovalRow(updated);
     });
-
-    return updated ? mapApprovalRow(updated) : null;
   } catch (error) {
     console.error('Decide approval action failed:', error);
     throw new Error('Failed to record human approval decision.', { cause: error });

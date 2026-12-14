@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { GoogleAuthProvider, getAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { redactFirestorePath, sanitizeClientErrorMessage } from './piiRedaction';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -23,15 +24,10 @@ export interface FirestoreErrorInfo {
   operationType: OperationType;
   path: string | null;
   authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
+    authenticated: boolean;
+    emailVerified: boolean;
+    isAnonymous: boolean;
+    providerIds: string[];
   };
 }
 
@@ -41,23 +37,20 @@ export function handleFirestoreError(
   path: string | null
 ): never {
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: sanitizeClientErrorMessage(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
+      authenticated: Boolean(auth.currentUser),
+      emailVerified: Boolean(auth.currentUser?.emailVerified),
+      isAnonymous: Boolean(auth.currentUser?.isAnonymous),
+      providerIds:
+        auth.currentUser?.providerData
+          ?.map((provider) => provider.providerId)
+          .filter((id): id is string => Boolean(id)) || [],
     },
     operationType,
-    path,
+    path: redactFirestorePath(path),
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.error('Firestore Error:', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 

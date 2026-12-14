@@ -1,6 +1,17 @@
 import express, { type Request, type Response, type Router } from 'express';
 import { GoogleGenAI } from '@google/genai';
-import type { AuthMiddleware, AuthenticatedRequest } from './authMiddleware.ts';
+import {
+  createOperationRateLimiter,
+  type AuthMiddleware,
+  type AuthenticatedRequest,
+  type OperationRateLimitConsumer,
+} from './authMiddleware.ts';
+import { getQuantumShield } from './quantumShieldCrypto.ts';
+import {
+  createEmergencyStopGuard,
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 import {
   GODX_LLM_SUBSYSTEM_VERSION,
   GODX_MODEL_VERSIONS,
@@ -69,7 +80,12 @@ export interface GodxLlmRouterOptions {
     prompt: string;
   }) => Promise<{ text: string; modelUsed: string }>;
   isGeminiConfigured?: () => boolean;
+  consumeRateLimit?: OperationRateLimitConsumer;
+  emergencyStopStore?: EmergencyStopPolicyStore;
 }
+
+const defaultGodxLlmRateLimitConsumer: OperationRateLimitConsumer = (params) =>
+  getQuantumShield().getStateStore().rateLimits.consume(params);
 
 let cachedGodxLlmGenAi: GoogleGenAI | null = null;
 
@@ -138,6 +154,36 @@ export function createGodxLlmRouter(options: GodxLlmRouterOptions): Router {
   const router = express.Router();
   const checkGemini = options.isGeminiConfigured ?? isDefaultGeminiConfigured;
   const invokeHostedModel = options.generateModelText ?? defaultGenerateHostedGeminiText;
+  const consumeRateLimit = options.consumeRateLimit ?? defaultGodxLlmRateLimitConsumer;
+  const enforceEmergencyStop = createEmergencyStopGuard({
+    store: options.emergencyStopStore ?? defaultEmergencyStopStore,
+    actionLabel: 'GOD-X LLM operations',
+  });
+
+  const datasetComputeRateLimit = createOperationRateLimiter({
+    operation: 'godx_llm_dataset',
+    maxRequests: 15,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const knowledgeSearchRateLimit = createOperationRateLimiter({
+    operation: 'godx_llm_knowledge',
+    maxRequests: 30,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const inferenceRateLimit = createOperationRateLimiter({
+    operation: 'godx_llm_inference',
+    maxRequests: 10,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const evaluationRateLimit = createOperationRateLimiter({
+    operation: 'godx_llm_evaluate',
+    maxRequests: 6,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
 
   // Read-only overview of the GOD-X LLM v0.2 subsystem (no secrets, no paid actions, no auto GPU launch)
   router.get('/overview', (_req: Request, res: Response) => {
@@ -200,53 +246,67 @@ export function createGodxLlmRouter(options: GodxLlmRouterOptions): Router {
     });
   });
 
-  // Full v0.2 dataset quality audit endpoint (stateless, supports up to 2,000 records)
-  router.post('/dataset/audit', (req: Request, res: Response) => {
-    const incomingRecords = Array.isArray(req.body?.records)
-      ? (req.body.records as DatasetRecord[])
-      : [...GODX_V02_COMBINED_DATASET];
-    const seed =
-      typeof req.body?.seed === 'number' && Number.isFinite(req.body.seed)
-        ? Math.floor(req.body.seed)
-        : 202601;
+  // Full v0.2 dataset quality audit endpoint (Authenticated + Rate Limited, up to 2,000 records)
+  router.post(
+    '/dataset/audit',
+    options.requireVerifiedUser,
+    datasetComputeRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
+      const incomingRecords = Array.isArray(req.body?.records)
+        ? (req.body.records as DatasetRecord[])
+        : [...GODX_V02_COMBINED_DATASET];
+      const seed =
+        typeof req.body?.seed === 'number' && Number.isFinite(req.body.seed)
+          ? Math.floor(req.body.seed)
+          : 202601;
 
-    if (incomingRecords.length === 0 || incomingRecords.length > 2000) {
-      res.status(400).json({ error: 'Provide between 1 and 2,000 dataset records to audit.' });
-      return;
+      if (incomingRecords.length === 0 || incomingRecords.length > 2000) {
+        res.status(400).json({ error: 'Provide between 1 and 2,000 dataset records to audit.' });
+        return;
+      }
+
+      const audit = auditDatasetQuality(incomingRecords, {
+        seed,
+        targetRecordCount: GODX_V02_DATASET_TARGET,
+      });
+      res.json({ audit });
     }
+  );
 
-    const audit = auditDatasetQuality(incomingRecords, {
-      seed,
-      targetRecordCount: GODX_V02_DATASET_TARGET,
-    });
-    res.json({ audit });
-  });
+  // Validate arbitrary JSONL/JSON/CSV/Markdown dataset drafts (Authenticated + Rate Limited)
+  router.post(
+    '/dataset/validate',
+    options.requireVerifiedUser,
+    datasetComputeRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
+      const format = req.body?.format as DatasetFormat;
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      const allowedFormats: DatasetFormat[] = ['jsonl', 'json', 'csv', 'markdown'];
 
-  // Validate arbitrary JSONL/JSON/CSV/Markdown dataset drafts (stateless, enforces secret/licence/factual rules)
-  router.post('/dataset/validate', (req: Request, res: Response) => {
-    const format = req.body?.format as DatasetFormat;
-    const content = typeof req.body?.content === 'string' ? req.body.content : '';
-    const allowedFormats: DatasetFormat[] = ['jsonl', 'json', 'csv', 'markdown'];
+      if (!allowedFormats.includes(format)) {
+        res.status(400).json({ error: 'Format must be one of jsonl, json, csv, or markdown.' });
+        return;
+      }
+      if (content.length > 500_000) {
+        res.status(413).json({ error: 'Dataset validation payload exceeds 500 KB preview limit.' });
+        return;
+      }
 
-    if (!allowedFormats.includes(format)) {
-      res.status(400).json({ error: 'Format must be one of jsonl, json, csv, or markdown.' });
-      return;
+      const parsed = parseDatasetContent(format, content);
+      const validation = validateDatasetRecords(parsed.records);
+      res.json({
+        parseErrors: parsed.parseErrors,
+        validation,
+      });
     }
-    if (content.length > 500_000) {
-      res.status(413).json({ error: 'Dataset validation payload exceeds 500 KB preview limit.' });
-      return;
-    }
+  );
 
-    const parsed = parseDatasetContent(format, content);
-    const validation = validateDatasetRecords(parsed.records);
-    res.json({
-      parseErrors: parsed.parseErrors,
-      validation,
-    });
-  });
-
-  // Deterministic deduplication + train/val/test split check
-  router.post('/dataset/process', (req: Request, res: Response) => {
+  // Deterministic deduplication + train/val/test split check (Authenticated + Rate Limited)
+  router.post(
+    '/dataset/process',
+    options.requireVerifiedUser,
+    datasetComputeRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
     const rawRecords = Array.isArray(req.body?.records)
       ? (req.body.records as Partial<DatasetRecord>[])
       : [];
@@ -293,64 +353,79 @@ export function createGodxLlmRouter(options: GodxLlmRouterOptions): Router {
     });
   });
 
-  // Validate training config & generate Colab/Kaggle notebook or Python script (never launches GPUs)
-  router.post('/training/build-artifacts', (req: Request, res: Response) => {
-    const incoming = (req.body?.config ?? {}) as Partial<TrainingConfig>;
-    const defaults = createDefaultTrainingConfig(
-      typeof incoming.baseModelId === 'string' ? incoming.baseModelId : 'qwen2.5-7b-instruct'
-    );
-    const merged: TrainingConfig = {
-      ...defaults,
-      ...incoming,
-      targetModules: Array.isArray(incoming.targetModules)
-        ? incoming.targetModules.filter((m): m is string => typeof m === 'string')
-        : defaults.targetModules,
-    };
+  // Validate training config & generate Colab/Kaggle notebook or Python script (Authenticated + Rate Limited)
+  router.post(
+    '/training/build-artifacts',
+    options.requireVerifiedUser,
+    datasetComputeRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
+      const incoming = (req.body?.config ?? {}) as Partial<TrainingConfig>;
+      const defaults = createDefaultTrainingConfig(
+        typeof incoming.baseModelId === 'string' ? incoming.baseModelId : 'qwen2.5-7b-instruct'
+      );
+      const merged: TrainingConfig = {
+        ...defaults,
+        ...incoming,
+        targetModules: Array.isArray(incoming.targetModules)
+          ? incoming.targetModules.filter((m): m is string => typeof m === 'string')
+          : defaults.targetModules,
+      };
 
-    const validation = validateTrainingConfig(merged);
-    const notebook = generateColabNotebookObject(merged);
-    const pythonScript = generateTrainingPythonScript(merged);
+      const validation = validateTrainingConfig(merged);
+      const notebook = generateColabNotebookObject(merged);
+      const pythonScript = generateTrainingPythonScript(merged);
 
-    res.json({
-      config: merged,
-      validation,
-      autoLaunchBlocked: true,
-      executionNote:
-        'Artifacts generated locally for manual execution on free Google Colab T4 or Kaggle GPU notebooks. No GPU session was launched.',
-      notebook,
-      pythonScript,
-    });
-  });
-
-  // Knowledge Retrieval Bridge search (Layer A — strictly separated from trained weights)
-  router.post('/knowledge/search', (req: Request, res: Response) => {
-    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-    const extraDocs = Array.isArray(req.body?.documents) ? req.body.documents.slice(0, 20) : [];
-
-    if (!query || query.length > 300) {
-      res.status(400).json({ error: 'Provide a knowledge query between 1 and 300 characters.' });
-      return;
+      res.json({
+        config: merged,
+        validation,
+        autoLaunchBlocked: true,
+        executionNote:
+          'Artifacts generated locally for manual execution on free Google Colab T4 or Kaggle GPU notebooks. No GPU session was launched.',
+        notebook,
+        pythonScript,
+      });
     }
+  );
 
-    const combinedDocs = [...INITIAL_GODX_KNOWLEDGE_DOCS, ...extraDocs];
-    const hits = defaultKnowledgeVectorAdapter.search(query, combinedDocs, 5);
-    res.json({
-      adapter: {
-        id: defaultKnowledgeVectorAdapter.id,
-        name: defaultKnowledgeVectorAdapter.name,
-        mode: defaultKnowledgeVectorAdapter.mode,
-      },
-      separatedFromModelWeights: true,
-      hits,
-    });
-  });
+  // Knowledge Retrieval Bridge search (Authenticated + Rate Limited)
+  router.post(
+    '/knowledge/search',
+    options.requireVerifiedUser,
+    knowledgeSearchRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
+      const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      const extraDocs = Array.isArray(req.body?.documents) ? req.body.documents.slice(0, 20) : [];
 
-  // Protected Cybersecurity Specialist Agent (verified Firebase Auth + authorization scope + zero shell exec)
+      if (!query || query.length > 300) {
+        res.status(400).json({ error: 'Provide a knowledge query between 1 and 300 characters.' });
+        return;
+      }
+
+      const combinedDocs = [...INITIAL_GODX_KNOWLEDGE_DOCS, ...extraDocs];
+      const hits = defaultKnowledgeVectorAdapter.search(query, combinedDocs, 5);
+      res.json({
+        adapter: {
+          id: defaultKnowledgeVectorAdapter.id,
+          name: defaultKnowledgeVectorAdapter.name,
+          mode: defaultKnowledgeVectorAdapter.mode,
+        },
+        separatedFromModelWeights: true,
+        hits,
+      });
+    }
+  );
+
+  // Protected Cybersecurity Specialist Agent (verified Firebase Auth + Emergency Stop + rate limit + authorization scope + zero shell exec)
   router.post(
     '/cyber-agent',
     options.requireVerifiedUser,
+    enforceEmergencyStop,
+    inferenceRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
-      const payload = (req.body ?? {}) as CyberAgentRequest;
+      const payload: CyberAgentRequest = {
+        ...((req.body ?? {}) as CyberAgentRequest),
+        emergencyStop: false, // Authoritatively enforced by server policy middleware above
+      };
       const policy = evaluateCyberAgentPolicy(payload);
 
       if (!policy.allowed) {
@@ -431,15 +506,13 @@ HARD RULES:
     }
   );
 
-  // Protected Independent Evaluation Lab Runner (held-out verification + real live scoring, zero fake scores)
+  // Protected Independent Evaluation Lab Runner (verified Firebase Auth + Emergency Stop + rate limit + held-out verification)
   router.post(
     '/evaluate/run',
     options.requireVerifiedUser,
+    enforceEmergencyStop,
+    evaluationRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is active. Release it before running evaluations.' });
-        return;
-      }
 
       const providerId: ModelRuntimeId = req.body?.providerId || 'gemini_hosted_dev';
       const selectedBaseModelId =

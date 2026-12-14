@@ -19,9 +19,9 @@ Every benchmark task is generated from a seeded structured warehouse scene repre
 | Oracle-Verified Valid Tasks | 284 |
 | Rejected Ambiguous / Invalid Candidates | 60 (17.4% rejection rate) |
 | Reasoning Categories Covered | 12 / 12 |
-| Evaluation Provenance | `real_ai` (Simulated: `false`, Live Gemini evaluations completed: 24) |
+| Evaluation Provenance | `real_ai` (Simulated: `false`; 24 live Gemini evaluations across 3 scenes: `vb-scene-001` [12], `vb-scene-002` [11], `vb-scene-003` [1]; 24/24 within tolerance, 23/24 exact match; full 284-task dataset not yet live-evaluated) |
 
-> **Honesty & Provenance Disclosure:** REAL AI MODEL EVALUATION — Evaluated live via gemini-4-hydrogen using PNG images and questions only (zero metadata leakage).
+> **Honesty & Provenance Disclosure:** REAL AI MODEL EVALUATION — Evaluated live via `gemini-4-hydrogen` on a 24-task subset (3 of 24 scenes) using PNG images and questions only (zero metadata leakage). The remaining 260 oracle-verified tasks have not yet undergone live model evaluation.
 
 ## Submission Package Contents
 

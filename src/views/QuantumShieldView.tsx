@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useGodWorkspace } from '../context/GodWorkspaceContext';
 import type {
+  QuantumShieldPublicHealth,
   QuantumShieldStatusSnapshot,
   ShieldAuditRecord,
 } from '../shared/quantumShieldTypes';
@@ -33,6 +34,8 @@ export const QuantumShieldView: React.FC = () => {
   const { firebaseUser, signInWithGoogle, recordAuditEvent } = useGodWorkspace();
 
   const [snapshot, setSnapshot] = useState<QuantumShieldStatusSnapshot | null>(null);
+  const [publicHealth, setPublicHealth] = useState<QuantumShieldPublicHealth | null>(null);
+  const [adminTelemetryRestricted, setAdminTelemetryRestricted] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -55,12 +58,34 @@ export const QuantumShieldView: React.FC = () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const resp = await fetch('/api/quantum-shield/health');
-      const data = (await resp.json()) as QuantumShieldStatusSnapshot;
-      if (!resp.ok) {
-        throw new Error(`Quantum Shield health check failed (HTTP ${resp.status}).`);
+      const healthResp = await fetch('/api/quantum-shield/health');
+      const healthData = (await healthResp.json()) as QuantumShieldPublicHealth;
+      if (!healthResp.ok) {
+        throw new Error(`Quantum Shield health check failed (HTTP ${healthResp.status}).`);
       }
-      setSnapshot(data);
+      setPublicHealth(healthData);
+
+      if (firebaseUser) {
+        const idToken = await firebaseUser.getIdToken();
+        const statusResp = await fetch('/api/quantum-shield/status', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (statusResp.ok) {
+          const data = (await statusResp.json()) as QuantumShieldStatusSnapshot;
+          setSnapshot(data);
+          setAdminTelemetryRestricted(false);
+          return;
+        }
+        if (statusResp.status === 401 || statusResp.status === 403) {
+          setSnapshot(null);
+          setAdminTelemetryRestricted(true);
+          return;
+        }
+        throw new Error(`Quantum Shield status check failed (HTTP ${statusResp.status}).`);
+      }
+
+      setSnapshot(null);
+      setAdminTelemetryRestricted(true);
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to reach Quantum Shield backend endpoint.'
@@ -68,7 +93,7 @@ export const QuantumShieldView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [firebaseUser]);
 
   useEffect(() => {
     void fetchSnapshot();
@@ -422,6 +447,26 @@ export const QuantumShieldView: React.FC = () => {
           <span>Refresh Posture</span>
         </button>
       </div>
+
+      {adminTelemetryRestricted && publicHealth && (
+        <div className="px-4 py-3 rounded-xl bg-blue-950/30 border border-blue-500/30 text-xs text-blue-100 flex flex-wrap items-center justify-between gap-3">
+          <span>
+            Public health: <strong className="font-mono text-emerald-300">{publicHealth.status}</strong>{' '}
+            (v{publicHealth.version}, Cloud KMS {publicHealth.cloudKmsConfigured ? 'configured' : 'dev mode'}).
+            Detailed audit logs, operator rotation history, agent identities, and KMS resource paths require
+            verified administrator authorization.
+          </span>
+          {!firebaseUser && (
+            <button
+              type="button"
+              onClick={signInWithGoogle}
+              className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Sign in with Google
+            </button>
+          )}
+        </div>
+      )}
 
       {loadError && (
         <div className="px-4 py-3 rounded-xl bg-red-950/30 border border-red-500/30 text-xs text-red-200 flex items-center gap-2">

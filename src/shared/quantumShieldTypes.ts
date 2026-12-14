@@ -29,7 +29,8 @@ export type ShieldAuditEventType =
   | 'KAGGLE_TIMESTAMP_REJECTED'
   | 'ARGON2ID_VERIFIED'
   | 'RECOVERY_CHECK'
-  | 'ADMIN_ACCESS_DENIED';
+  | 'ADMIN_ACCESS_DENIED'
+  | 'EMERGENCY_STOP_UPDATED';
 
 export interface KeyVersionMetadata {
   version: number;
@@ -155,6 +156,22 @@ export interface RecoveryReadinessStatus {
   secretManagerRequiredForProd: string[];
   lastRecoveryCheckAt: string;
   summary: string;
+}
+
+export interface QuantumShieldPublicHealth {
+  status: 'operational' | 'degraded';
+  version: string;
+  timestamp: string;
+  cryptographicPrimitives: {
+    symmetricDataEncryption: 'AES-256-GCM';
+    keyDerivation: 'HKDF-SHA-384';
+    postQuantumKem: 'ML-KEM-768';
+    postQuantumSignatures: 'ML-DSA-65';
+    passwordHashing: 'Argon2id';
+  };
+  cloudKmsConfigured: boolean;
+  durableSharedStateEnabled: boolean;
+  detailedTelemetryRequiresAdmin: true;
 }
 
 export interface QuantumShieldStatusSnapshot {

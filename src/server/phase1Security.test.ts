@@ -248,9 +248,10 @@ describe('Phase 1 Remediation — V-03 Server-Side Verified Admin Authorization'
       };
       const tsSec = String(Math.floor(Date.now() / 1000));
       const reqId = `req-${crypto.randomUUID()}`;
+      const rawBody = JSON.stringify(kaggleBody);
       const sig = `sha384=${crypto
         .createHmac('sha384', process.env.GOD_INGEST_TOKEN)
-        .update(`${tsSec}.${reqId}.${canonicalizeJson(kaggleBody)}`)
+        .update(`${tsSec}.${reqId}.${rawBody}`)
         .digest('hex')}`;
 
       const stageResp = await fetch(`${base}/api/integrations/kaggle/runs`, {
@@ -262,7 +263,7 @@ describe('Phase 1 Remediation — V-03 Server-Side Verified Admin Authorization'
           'X-GOD-Request-Id': reqId,
           'X-GOD-Signature': sig,
         },
-        body: JSON.stringify(kaggleBody),
+        body: rawBody,
       });
       assert.equal(stageResp.status, 202, 'staging a Kaggle run must succeed');
 

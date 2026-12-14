@@ -13,17 +13,34 @@ export function createQuantumShieldRouter(
 ): express.Router {
   const router = express.Router();
 
-  // Read-only non-sensitive cryptographic posture snapshot (never exposes secrets or private keys)
-  router.get('/health', async (req: Request, res: Response) => {
+  // Minimal public liveness/health endpoint (zero audit logs, emails, agent identities, or KMS resource paths)
+  router.get('/health', (_req: Request, res: Response) => {
     try {
       const shield = getQuantumShield();
-      res.json(await shield.getStatusSnapshotAsync(req));
+      res.json(shield.getPublicHealthStatus());
     } catch (err) {
       res.status(503).json({
+        status: 'degraded',
         error: err instanceof Error ? err.message : 'Quantum Shield security state unavailable.',
       });
     }
   });
+
+  // Full cryptographic posture, audit logs, agent identities, and KMS details (Verified Admin only)
+  router.get(
+    '/status',
+    requireVerifiedAdmin,
+    async (req: QuantumShieldAuthenticatedRequest, res: Response) => {
+      try {
+        const shield = getQuantumShield();
+        res.json(await shield.getStatusSnapshotAsync(req));
+      } catch (err) {
+        res.status(503).json({
+          error: err instanceof Error ? err.message : 'Quantum Shield security state unavailable.',
+        });
+      }
+    }
+  );
 
   // Rotate active AES-256-GCM data encryption key version (Admin only)
   router.post(
@@ -153,7 +170,7 @@ export function createQuantumShieldRouter(
             ciphertextBytes: Buffer.from(envelope.ciphertextB64, 'base64').length,
             aadSha384Prefix: envelope.aadSha384.slice(0, 24),
           },
-          snapshot: await shield.getStatusSnapshotAsync(req),
+          ...(req.authUser?.isAdmin ? { snapshot: await shield.getStatusSnapshotAsync(req) } : {}),
         });
       } catch (err) {
         res.status(500).json({
@@ -190,7 +207,7 @@ export function createQuantumShieldRouter(
         res.json({
           ok: true,
           result,
-          snapshot: await shield.getStatusSnapshotAsync(req),
+          ...(req.authUser?.isAdmin ? { snapshot: await shield.getStatusSnapshotAsync(req) } : {}),
         });
       } catch (err) {
         res.status(500).json({
@@ -255,7 +272,7 @@ export function createQuantumShieldRouter(
           replayBlocked: !replayVerify.valid,
           replayReason: replayVerify.reason,
           tamperRejected,
-          snapshot: await shield.getStatusSnapshotAsync(req),
+          ...(req.authUser?.isAdmin ? { snapshot: await shield.getStatusSnapshotAsync(req) } : {}),
         });
       } catch (err) {
         res.status(400).json({
@@ -370,7 +387,7 @@ export function createQuantumShieldRouter(
           },
           verifiedClean: verifyOk.valid,
           tamperedArtifactRejected: !tamperFail.valid,
-          snapshot: await shield.getStatusSnapshotAsync(req),
+          ...(req.authUser?.isAdmin ? { snapshot: await shield.getStatusSnapshotAsync(req) } : {}),
         });
       } catch (err) {
         res.status(400).json({

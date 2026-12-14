@@ -62,13 +62,13 @@
 | Timestamp | `2026-12-06T18:34:59.047Z` |
 | Adapter / Model | Gemini Vision (Live AI Model) (`gemini-4-hydrogen`) |
 | Provider Type | `real_ai` (Simulated: `false`) |
-| Live AI Evaluations Completed | 24 |
-| Evaluated Responses | 24 / 284 |
-| Overall Accuracy | **100%** (24/24) |
+| Live AI Evaluations Completed | 24 (across 3 scenes: `vb-scene-001` [12], `vb-scene-002` [11], `vb-scene-003` [1]) |
+| Evaluated Responses | 24 / 284 oracle-verified tasks (260 tasks remain un-evaluated by live AI) |
+| Overall Accuracy (within tolerance) | **100%** (24/24 sample subset; 23/24 exact matches + 1 distance estimate within ±0.75m) |
 | Spatial Reasoning Accuracy | 100% |
 | Object Counting Accuracy | 100% |
 | Distance Estimation Accuracy | 100% |
-| Exact Match Count | 23 |
+| Exact Match Count | 23 / 24 |
 | Error Rate | 0% |
 | Invalid Response Rate | 0% (0 responses) |
 | Ambiguity Rejection Rate | 17.4% |

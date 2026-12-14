@@ -61,11 +61,12 @@ Run the VisionBench unit & integration tests:
 npx --yes tsx --test src/visionbench/visionBench.test.ts
 ```
 
-Run the complete GOD-X regression test suite (83 TypeScript tests + 7 Sentinel Python tests):
+Run the complete GOD-X regression test suite (151 TypeScript tests, 13 official Firebase Firestore Rules Emulator tests across 22 entities, and 7 Sentinel Python tests):
 
 ```bash
-npx --yes tsx --test $(find src -name '*.test.ts' | sort)
-python3 -m unittest discover -s sentinel-agent -p 'test_*.py' -v
+npm test
+npm run test:rules
+npm run test:python
 ```
 
 Run production build & TypeScript check:

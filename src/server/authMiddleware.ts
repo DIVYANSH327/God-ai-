@@ -109,6 +109,7 @@ export interface AuthMiddlewareFactoryOptions {
   checkRateLimit?: (uid: string) => RateLimitCheckResult | Promise<RateLimitCheckResult>;
   env?: NodeJS.ProcessEnv;
   onAdminDenied?: (info: { uid: string; email?: string; path: string; method: string }) => void;
+  onAuthFailure?: (info: { reason: string; path: string; method: string; uid?: string }) => void;
 }
 
 export function createAuthMiddlewares(options: AuthMiddlewareFactoryOptions): {
@@ -119,8 +120,14 @@ export function createAuthMiddlewares(options: AuthMiddlewareFactoryOptions): {
     req: AuthenticatedRequest,
     res: Response
   ): Promise<VerifiedAuthUser | null> => {
+    const reqPath = req.originalUrl || req.path;
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      options.onAuthFailure?.({
+        reason: 'missing_bearer_header',
+        path: reqPath,
+        method: req.method,
+      });
       res.status(401).json({
         error: 'Authentication required. Sign in with Google to access GOD-X services.',
       });
@@ -129,6 +136,11 @@ export function createAuthMiddlewares(options: AuthMiddlewareFactoryOptions): {
 
     const idToken = authHeader.slice('Bearer '.length).trim();
     if (!idToken) {
+      options.onAuthFailure?.({
+        reason: 'empty_bearer_token',
+        path: reqPath,
+        method: req.method,
+      });
       res.status(401).json({ error: 'Missing Firebase authentication token.' });
       return null;
     }
@@ -136,6 +148,12 @@ export function createAuthMiddlewares(options: AuthMiddlewareFactoryOptions): {
     try {
       const decoded = await options.verifyIdToken(idToken);
       if (decoded.email_verified !== true) {
+        options.onAuthFailure?.({
+          reason: 'unverified_email',
+          path: reqPath,
+          method: req.method,
+          uid: decoded.uid,
+        });
         res.status(403).json({
           error: 'Verified Google account email is required to execute GOD-X requests.',
         });
@@ -166,6 +184,11 @@ export function createAuthMiddlewares(options: AuthMiddlewareFactoryOptions): {
       req.authUser = authUser;
       return authUser;
     } catch {
+      options.onAuthFailure?.({
+        reason: 'invalid_or_expired_token',
+        path: reqPath,
+        method: req.method,
+      });
       res.status(401).json({
         error: 'Invalid or expired session token. Please sign in with Google again.',
       });
@@ -204,3 +227,54 @@ export function createAuthMiddlewares(options: AuthMiddlewareFactoryOptions): {
 
   return { requireVerifiedFirebaseUser, requireVerifiedAdmin };
 }
+
+export type OperationRateLimitConsumer = (params: {
+  principalId: string;
+  operation: string;
+  maxRequests: number;
+  windowMs: number;
+}) => Promise<RateLimitCheckResult> | RateLimitCheckResult;
+
+/**
+ * Operation-specific fail-closed per-UID rate limiter for compute-heavy and
+ * upstream AI endpoints (runs AFTER `requireVerifiedUser`).
+ */
+export function createOperationRateLimiter(options: {
+  operation: string;
+  maxRequests: number;
+  windowMs?: number;
+  consume: OperationRateLimitConsumer;
+}): AuthMiddleware {
+  const windowMs = options.windowMs ?? 60_000;
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const authReq = req as AuthenticatedRequest;
+    const principalId = authReq.authUser?.uid || `ip:${req.ip || 'unknown'}`;
+    let rate: RateLimitCheckResult;
+    try {
+      rate = await options.consume({
+        principalId,
+        operation: options.operation,
+        maxRequests: options.maxRequests,
+        windowMs,
+      });
+    } catch {
+      res.status(503).json({
+        error: 'Rate-limiting security state store is temporarily unavailable. Request rejected fail-closed.',
+      });
+      return;
+    }
+
+    res.setHeader('X-RateLimit-Limit', String(rate.limit));
+    res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Rate limit exceeded for ${options.operation} (${rate.limit} req/${Math.round(windowMs / 1000)}s). Retry in ${rate.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    next();
+  };
+}
+

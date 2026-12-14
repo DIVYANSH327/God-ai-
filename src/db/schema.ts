@@ -1,5 +1,5 @@
 import { relations } from 'drizzle-orm';
-import { integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { boolean, index, integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
 
 // Linked to Firebase Auth UID directly as primary key for type-safe foreign keys
 export const users = pgTable('users', {
@@ -290,4 +290,239 @@ export const qsAuditEvents = pgTable('qs_audit_events', {
   detail: text('detail').notNull(),
   verified: text('verified').notNull(), // 'true' | 'false'
 });
+
+// ============================================================================
+// GOD-X Phase 2 — Authoritative Server-Backed Emergency Stop Policy Store
+// Supports per-tenant ('user:<uid>') and admin-controlled ('global') kill switch.
+// ============================================================================
+
+export const godSecurityPolicies = pgTable(
+  'god_security_policies',
+  {
+    scopeKey: text('scope_key').primaryKey(), // 'global' | 'user:<uid>'
+    userId: text('user_id'),
+    emergencyStop: boolean('emergency_stop').default(false).notNull(),
+    reason: text('reason').default('').notNull(),
+    updatedBy: text('updated_by').notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('god_security_policies_user_id_idx').on(table.userId)]
+);
+
+// ============================================================================
+// GOD-X Phase 2 — Durable Kaggle Staging & Deduplication Tables
+// Survives restarts; PRIMARY KEY on run_id enforces atomic deduplication even
+// after acknowledgment (status transitions 'staged' -> 'acknowledged').
+// ============================================================================
+
+export const kaggleStagedRuns = pgTable(
+  'kaggle_staged_runs',
+  {
+    runId: text('run_id').primaryKey(),
+    tenantScope: text('tenant_scope').default('global').notNull(),
+    status: text('status').default('staged').notNull(), // 'staged' | 'acknowledged'
+    experimentName: text('experiment_name').notNull(),
+    notebookSlug: text('notebook_slug').notNull(),
+    modelName: text('model_name').notNull(),
+    framework: text('framework').notNull(),
+    runStatus: text('run_status').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    callerIp: text('caller_ip').notNull(),
+    ingestedAt: timestamp('ingested_at').defaultNow().notNull(),
+    acknowledgedAt: timestamp('acknowledged_at'),
+    acknowledgedBy: text('acknowledged_by'),
+  },
+  (table) => [
+    index('kaggle_staged_runs_status_tenant_idx').on(table.status, table.tenantScope),
+    index('kaggle_staged_runs_ingested_at_idx').on(table.ingestedAt),
+  ]
+);
+
+export const kaggleAuditEvents = pgTable(
+  'kaggle_audit_events',
+  {
+    id: text('id').primaryKey(),
+    tenantScope: text('tenant_scope').default('global').notNull(),
+    event: text('event').notNull(),
+    runId: text('run_id'),
+    statusCode: integer('status_code').notNull(),
+    callerIp: text('caller_ip').notNull(),
+    detail: text('detail').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('kaggle_audit_events_tenant_created_idx').on(table.tenantScope, table.createdAt),
+  ]
+);
+
+// ============================================================================
+// GOD-X Phase 5 — Secure Digital Core Tables
+// Centralized least-privilege permissions, single-use human approvals,
+// generalized authorized device registry, controlled tool execution ledger,
+// and append-only tamper-evident operational audit log.
+// NEVER stores plaintext tokens, passwords, private keys, or raw secrets.
+// ============================================================================
+
+export const digitalCorePermissionGrants = pgTable(
+  'dc_permission_grants',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    principalType: text('principal_type').notNull(), // 'agent' | 'integration' | 'device'
+    principalId: text('principal_id').notNull(),
+    permission: text('permission').notNull(),
+    actionClass: text('action_class').notNull(), // 'read_only' | 'state_changing' | 'destructive' | 'sensitive'
+    requiresHumanApproval: boolean('requires_human_approval').default(false).notNull(),
+    constraintsJson: text('constraints_json').default('{}').notNull(),
+    grantedBy: text('granted_by').notNull(),
+    grantedAt: timestamp('granted_at').defaultNow().notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    revokedAt: timestamp('revoked_at'),
+    revokedBy: text('revoked_by'),
+    revocationReason: text('revocation_reason'),
+  },
+  (table) => [
+    index('dc_perm_grants_tenant_principal_idx').on(
+      table.tenantId,
+      table.principalType,
+      table.principalId
+    ),
+    index('dc_perm_grants_permission_idx').on(table.permission),
+  ]
+);
+
+export const digitalCoreHumanApprovals = pgTable(
+  'dc_human_approvals',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    principalType: text('principal_type').notNull(), // 'agent' | 'integration' | 'device' | 'user'
+    principalId: text('principal_id').notNull(),
+    operation: text('operation').notNull(),
+    resourceTarget: text('resource_target').notNull(),
+    riskLevel: text('risk_level').notNull(), // 'medium' | 'high' | 'critical'
+    rationale: text('rationale').notNull(),
+    correlationId: text('correlation_id').notNull(),
+    status: text('status').default('pending').notNull(), // 'pending' | 'approved' | 'rejected' | 'consumed' | 'expired'
+    requestedBy: text('requested_by').notNull(),
+    decidedBy: text('decided_by'),
+    decisionNote: text('decision_note'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    decidedAt: timestamp('decided_at'),
+    consumedAt: timestamp('consumed_at'),
+  },
+  (table) => [
+    index('dc_human_approvals_tenant_status_idx').on(table.tenantId, table.status),
+    index('dc_human_approvals_principal_op_idx').on(table.principalId, table.operation),
+  ]
+);
+
+export const digitalCoreDeviceEnrollmentTokens = pgTable(
+  'dc_device_enrollment_tokens',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    tokenPrefix: text('token_prefix').notNull(),
+    displayName: text('display_name').notNull(),
+    deviceType: text('device_type').notNull(), // 'personal_computer' | 'mobile_device' | 'esp32' | 'raspberry_pi' | 'camera_sensor' | 'printer_3d' | 'robotics_hardware'
+    capabilitiesJson: text('capabilities_json').default('[]').notNull(),
+    permissionScopeJson: text('permission_scope_json').default('[]').notNull(),
+    authMethod: text('auth_method').default('device_token_sha256').notNull(),
+    credentialTtlHours: integer('credential_ttl_hours').default(720).notNull(),
+    authorizedBy: text('authorized_by').notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    usedAt: timestamp('used_at'),
+    usedByDeviceId: text('used_by_device_id'),
+    revokedAt: timestamp('revoked_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('dc_dev_enroll_tokens_tenant_idx').on(table.tenantId),
+  ]
+);
+
+export const digitalCoreDevices = pgTable(
+  'dc_authorized_devices',
+  {
+    id: text('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    displayName: text('display_name').notNull(),
+    deviceType: text('device_type').notNull(),
+    capabilitiesJson: text('capabilities_json').default('[]').notNull(),
+    connectionStatus: text('connection_status').default('registered').notNull(), // 'registered' | 'online' | 'offline' | 'suspended' | 'revoked'
+    registrationStatus: text('registration_status').default('active').notNull(), // 'pending_authorization' | 'active' | 'revoked' | 'removed'
+    permissionScopeJson: text('permission_scope_json').default('[]').notNull(),
+    authMethod: text('auth_method').default('device_token_sha256').notNull(), // 'device_token_sha256' | 'mtls_cert_sha256'
+    credentialHash: text('credential_hash').notNull(),
+    credentialPrefix: text('credential_prefix').notNull(),
+    certificateRef: text('certificate_ref'),
+    credentialExpiresAt: timestamp('credential_expires_at').notNull(),
+    enrolledBy: text('enrolled_by').notNull(),
+    enrolledAt: timestamp('enrolled_at').defaultNow().notNull(),
+    revokedAt: timestamp('revoked_at'),
+    revokedBy: text('revoked_by'),
+    revocationReason: text('revocation_reason'),
+    lastSeenAt: timestamp('last_seen_at'),
+    metadataJson: text('metadata_json').default('{}').notNull(),
+  },
+  (table) => [
+    index('dc_authorized_devices_tenant_idx').on(table.tenantId),
+    index('dc_authorized_devices_status_idx').on(table.registrationStatus, table.connectionStatus),
+  ]
+);
+
+export const digitalCoreToolExecutions = pgTable(
+  'dc_tool_executions',
+  {
+    id: text('id').primaryKey(),
+    correlationId: text('correlation_id').notNull(),
+    tenantId: text('tenant_id').notNull(),
+    principalType: text('principal_type').notNull(),
+    requestingAgentId: text('requesting_agent_id').notNull(),
+    toolId: text('tool_id').notNull(),
+    actionClass: text('action_class').notNull(),
+    permissionRequired: text('permission_required').notNull(),
+    permissionDecision: text('permission_decision').notNull(), // 'allow' | 'deny' | 'approval_required'
+    decisionReason: text('decision_reason').notNull(),
+    approvalId: text('approval_id'),
+    inputSummaryJson: text('input_summary_json').default('{}').notNull(),
+    status: text('status').notNull(), // 'succeeded' | 'denied' | 'timed_out' | 'failed' | 'blocked_emergency_stop'
+    durationMs: integer('duration_ms').default(0).notNull(),
+    resultSummary: text('result_summary').default('').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('dc_tool_exec_tenant_created_idx').on(table.tenantId, table.createdAt),
+    index('dc_tool_exec_correlation_idx').on(table.correlationId),
+  ]
+);
+
+export const digitalCoreAuditEvents = pgTable(
+  'dc_audit_events',
+  {
+    id: text('id').primaryKey(),
+    timestamp: timestamp('timestamp').defaultNow().notNull(),
+    category: text('category').notNull(),
+    eventType: text('event_type').notNull(),
+    severity: text('severity').notNull(), // 'info' | 'warning' | 'critical'
+    tenantId: text('tenant_id'),
+    actor: text('actor').notNull(),
+    actorType: text('actor_type').notNull(), // 'user' | 'admin' | 'agent' | 'device' | 'system' | 'anonymous'
+    target: text('target').notNull(),
+    correlationId: text('correlation_id'),
+    outcome: text('outcome').notNull(), // 'allow' | 'deny' | 'error' | 'info'
+    detail: text('detail').notNull(),
+    prevHash: text('prev_hash').notNull(),
+    entryHash: text('entry_hash').notNull(),
+  },
+  (table) => [
+    index('dc_audit_events_tenant_ts_idx').on(table.tenantId, table.timestamp),
+    index('dc_audit_events_category_ts_idx').on(table.category, table.timestamp),
+    index('dc_audit_events_correlation_idx').on(table.correlationId),
+  ]
+);
+
+
 

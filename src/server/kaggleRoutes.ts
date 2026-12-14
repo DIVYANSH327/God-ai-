@@ -9,43 +9,31 @@ import {
   type KaggleExperimentRun,
 } from '../shared/kaggleValidation.ts';
 import {
+  defaultKagglePersistenceStore,
+  type KaggleAuditRecord,
+  type KagglePersistenceStore,
+} from '../db/kaggleRepository.ts';
+import {
   REPLAY_MAX_SKEW_SECONDS,
-  canonicalizeJson,
   getQuantumShield,
 } from './quantumShieldCrypto.ts';
 import type { AuthMiddleware, AuthenticatedRequest } from './authMiddleware.ts';
 
 export type KaggleAuthenticatedRequest = AuthenticatedRequest;
 
-export interface KaggleAuditEntry {
-  id: string;
-  timestamp: string;
-  event: string;
-  runId?: string;
-  statusCode: number;
-  callerIp: string;
-  detail: string;
+interface KaggleRawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
+
+export type KaggleAuditEntry = KaggleAuditRecord;
+
+export interface KaggleRouterOptions {
+  store?: KagglePersistenceStore;
 }
 
 // Shared durable window rate limiter for Kaggle ingestion (30 requests / minute per IP)
 const KAGGLE_RATE_WINDOW_MS = 60_000;
 const KAGGLE_RATE_MAX_REQUESTS = 30;
-
-// Server-side duplicate runId registry & staged queue (Starter Tier mode: zero firebase-admin/firestore writes)
-const seenRunIds = new Set<string>();
-const stagedRuns = new Map<string, KaggleExperimentRun>();
-const kaggleAuditTrail: KaggleAuditEntry[] = [];
-
-function recordKaggleAudit(entry: Omit<KaggleAuditEntry, 'id' | 'timestamp'>): void {
-  kaggleAuditTrail.unshift({
-    id: `kaud-${crypto.randomUUID().slice(0, 10)}`,
-    timestamp: new Date().toISOString(),
-    ...entry,
-  });
-  if (kaggleAuditTrail.length > 100) {
-    kaggleAuditTrail.length = 100;
-  }
-}
 
 async function checkKaggleRateLimit(
   principalId: string
@@ -85,19 +73,52 @@ function getFirebaseConfigurationState() {
   };
 }
 
+function resolveTenantScopeHeader(req: Request): string {
+  const raw = String(req.headers['x-god-tenant-scope'] || '').trim();
+  if (!raw) return 'global';
+  return /^[a-zA-Z0-9._:-]{1,96}$/.test(raw) ? raw : 'global';
+}
+
 export function createKaggleRouter(
-  requireVerifiedAdmin: AuthMiddleware
+  requireVerifiedAdmin: AuthMiddleware,
+  options?: KaggleRouterOptions
 ): express.Router {
   const router = express.Router();
+  const store = options?.store ?? defaultKagglePersistenceStore;
 
-  // Enforce strict 256 KB JSON payload limit specifically on Kaggle integration routes
-  router.use(express.json({ limit: KAGGLE_PAYLOAD_LIMIT_BYTES }));
+  const safeRecordAudit = async (entry: {
+    event: string;
+    runId?: string;
+    statusCode: number;
+    callerIp: string;
+    detail: string;
+    tenantScope?: string;
+  }): Promise<void> => {
+    try {
+      await store.recordAudit(entry);
+    } catch (err) {
+      console.error(
+        'Kaggle persistent audit write failed:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  };
+
+  // Enforce strict 256 KB JSON payload limit and preserve exact raw request bytes for HMAC verification
+  router.use(
+    express.json({
+      limit: KAGGLE_PAYLOAD_LIMIT_BYTES,
+      verify: (req, _res, buf) => {
+        (req as KaggleRawBodyRequest).rawBody = Buffer.from(buf);
+      },
+    })
+  );
 
   // Clean JSON error handling for 413 Payload Too Large and malformed JSON syntax
   router.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     const e = err as { status?: number; type?: string; message?: string } | null;
     if (e && (e.type === 'entity.too.large' || e.status === 413)) {
-      recordKaggleAudit({
+      void safeRecordAudit({
         event: 'PAYLOAD_TOO_LARGE',
         statusCode: 413,
         callerIp: req.ip || 'unknown',
@@ -109,7 +130,7 @@ export function createKaggleRouter(
       return;
     }
     if (e && (e.type === 'entity.parse.failed' || e.status === 400)) {
-      recordKaggleAudit({
+      void safeRecordAudit({
         event: 'INVALID_JSON',
         statusCode: 400,
         callerIp: req.ip || 'unknown',
@@ -122,7 +143,7 @@ export function createKaggleRouter(
   });
 
   // GET /api/integrations/kaggle/health — never reveals secrets
-  router.get('/health', (_req: Request, res: Response) => {
+  router.get('/health', async (_req: Request, res: Response) => {
     const ingestTokenConfigured = Boolean(process.env.GOD_INGEST_TOKEN?.trim());
     const fb = getFirebaseConfigurationState();
     const geminiConfigured = Boolean(
@@ -141,8 +162,24 @@ export function createKaggleRouter(
       );
     }
 
-    res.json({
-      status: configurationIssues.length === 0 ? 'ready_starter_tier_bridge' : 'configuration_required',
+    let stagedCount: number | null = null;
+    let durableStorageHealthy = true;
+    try {
+      stagedCount = await store.countStagedRuns();
+    } catch {
+      durableStorageHealthy = false;
+      configurationIssues.push(
+        'PostgreSQL Kaggle staging store is unavailable. Webhook staging and deduplication will fail closed (503) until database connectivity is restored.'
+      );
+    }
+
+    res.status(durableStorageHealthy ? 200 : 503).json({
+      status:
+        configurationIssues.length === 0
+          ? 'ready_starter_tier_bridge'
+          : durableStorageHealthy
+            ? 'configuration_required'
+            : 'storage_unavailable',
       application: 'AI GOD (GOD-X)',
       version: GOD_CORE_VERSION,
       timestamp: new Date().toISOString(),
@@ -159,11 +196,14 @@ export function createKaggleRouter(
         serverSideFirestoreWriteSupported: false,
         starterTierLimitationNote:
           'This app uses a Google AI Studio-managed Starter Tier Firebase project. Direct server-side Firestore writes via Firebase Admin SDK require upgrading the project in-place to a user-owned Google Cloud project; authenticated client-side Firestore writes to kaggle_runs work immediately.',
-        stagedRunsPendingClientSync: stagedRuns.size,
+        stagingPersistenceBackend: 'postgresql',
+        durableStorageHealthy,
+        stagedRunsPendingClientSync: stagedCount,
         replayProtectionEnabled: true,
         strictReplayHeadersRequired: process.env.GOD_INGEST_STRICT_REPLAY !== 'false',
+        strictSignatureRequired: process.env.GOD_INGEST_STRICT_REPLAY !== 'false',
         maxTimestampSkewSeconds: REPLAY_MAX_SKEW_SECONDS,
-        hmacSignatureSupported: 'HMAC-SHA-384 (X-GOD-Signature)',
+        hmacSignatureSupported: 'HMAC-SHA-384 (X-GOD-Signature over raw request bytes)',
       },
       configurationIssues,
     });
@@ -172,14 +212,16 @@ export function createKaggleRouter(
   // POST /api/integrations/kaggle/runs — authenticated via server-side GOD_INGEST_TOKEN
   router.post('/runs', async (req: Request, res: Response) => {
     const callerIp = req.ip || 'unknown';
+    const tenantScope = resolveTenantScopeHeader(req);
     const expectedToken = process.env.GOD_INGEST_TOKEN?.trim() || '';
     const fb = getFirebaseConfigurationState();
 
     if (!expectedToken) {
-      recordKaggleAudit({
+      await safeRecordAudit({
         event: 'MISSING_INGEST_TOKEN_CONFIG',
         statusCode: 503,
         callerIp,
+        tenantScope,
         detail: 'Blocked Kaggle ingest because GOD_INGEST_TOKEN is not configured on the server.',
       });
       res.status(503).json({
@@ -190,10 +232,11 @@ export function createKaggleRouter(
     }
 
     if (!fb.firebaseConfigured) {
-      recordKaggleAudit({
+      await safeRecordAudit({
         event: 'MISSING_FIREBASE_CONFIG',
         statusCode: 503,
         callerIp,
+        tenantScope,
         detail: 'Blocked Kaggle ingest because Firebase project configuration is missing.',
       });
       res.status(503).json({
@@ -207,7 +250,8 @@ export function createKaggleRouter(
       rate = await checkKaggleRateLimit(`kaggle:${callerIp}`);
     } catch {
       res.status(503).json({
-        error: 'Rate-limiting security state store is temporarily unavailable. Request rejected fail-closed.',
+        error:
+          'Rate-limiting security state store is temporarily unavailable. Request rejected fail-closed.',
       });
       return;
     }
@@ -215,10 +259,11 @@ export function createKaggleRouter(
     res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
-      recordKaggleAudit({
+      await safeRecordAudit({
         event: 'RATE_LIMITED',
         statusCode: 429,
         callerIp,
+        tenantScope,
         detail: `Rate limit exceeded (${KAGGLE_RATE_MAX_REQUESTS} req/min).`,
       });
       res.status(429).json({
@@ -235,10 +280,11 @@ export function createKaggleRouter(
 
     const shield = getQuantumShield();
     if (!providedToken || !timingSafeCompareToken(providedToken, expectedToken)) {
-      recordKaggleAudit({
+      await safeRecordAudit({
         event: 'AUTH_REJECTED',
         statusCode: 401,
         callerIp,
+        tenantScope,
         detail: 'Rejected unauthorized Kaggle ingest request (missing or invalid GOD_INGEST_TOKEN).',
       });
       shield.recordAudit({
@@ -250,35 +296,41 @@ export function createKaggleRouter(
         verified: false,
       });
       res.status(401).json({
-        error: 'Unauthorized: provide a valid GOD_INGEST_TOKEN via Authorization: Bearer <token> or X-GOD-Ingest-Token.',
+        error:
+          'Unauthorized: provide a valid GOD_INGEST_TOKEN via Authorization: Bearer <token> or X-GOD-Ingest-Token.',
       });
       return;
     }
 
-    // Quantum Shield v1.0: Durable timestamp skew, Request ID replay protection, and optional HMAC-SHA-384 verification
+    // Quantum Shield v1.0: Durable timestamp skew, Request ID + signature replay protection,
+    // and mandatory raw-body HMAC-SHA-384 verification when strict mode is enabled.
     const strictReplay = process.env.GOD_INGEST_STRICT_REPLAY !== 'false';
+    const rawBodyBytes = (req as KaggleRawBodyRequest).rawBody ?? Buffer.alloc(0);
     let replayCheck: { ok: boolean; statusCode?: number; error?: string; replayProtected: boolean };
     try {
       replayCheck = await shield.validateApiReplayAndTimestampAsync({
         requestId: String(req.headers['x-god-request-id'] || ''),
         timestampHeader: String(req.headers['x-god-timestamp'] || ''),
         requireHeaders: strictReplay,
+        requireSignature: strictReplay,
         signatureHeader: String(req.headers['x-god-signature'] || '') || undefined,
-        rawBodyCanonical: canonicalizeJson(req.body ?? {}),
+        rawBody: rawBodyBytes,
         sharedSecret: expectedToken,
       });
     } catch {
       res.status(503).json({
-        error: 'Replay-protection security state store is temporarily unavailable. Request rejected fail-closed.',
+        error:
+          'Replay-protection security state store is temporarily unavailable. Request rejected fail-closed.',
       });
       return;
     }
     if (!replayCheck.ok) {
       const code = replayCheck.statusCode || 400;
-      recordKaggleAudit({
+      await safeRecordAudit({
         event: code === 409 ? 'REPLAY_ATTACK_BLOCKED' : 'REPLAY_HEADER_REJECTED',
         statusCode: code,
         callerIp,
+        tenantScope,
         detail: replayCheck.error || 'Rejected by Quantum Shield replay/timestamp guard.',
       });
       res.status(code).json({
@@ -289,10 +341,11 @@ export function createKaggleRouter(
 
     const validation = validateKaggleRunPayload(req.body);
     if (!validation.valid || !validation.normalized) {
-      recordKaggleAudit({
+      await safeRecordAudit({
         event: 'VALIDATION_FAILED',
         statusCode: 400,
         callerIp,
+        tenantScope,
         detail: validation.error || 'Invalid Kaggle experiment payload.',
       });
       res.status(400).json({ error: validation.error || 'Invalid payload.' });
@@ -300,20 +353,6 @@ export function createKaggleRouter(
     }
 
     const { runId } = validation.normalized;
-    if (seenRunIds.has(runId)) {
-      recordKaggleAudit({
-        event: 'DUPLICATE_RUN_REJECTED',
-        runId,
-        statusCode: 409,
-        callerIp,
-        detail: `Rejected duplicate Kaggle runId "${runId}".`,
-      });
-      res.status(409).json({
-        error: `Duplicate runId "${runId}" rejected. Each Kaggle experiment run must use a unique runId.`,
-      });
-      return;
-    }
-
     const record: KaggleExperimentRun = {
       ...validation.normalized,
       ownerUid: '',
@@ -321,16 +360,33 @@ export function createKaggleRouter(
       sourceChannel: 'kaggle_webhook_staged',
     };
 
-    seenRunIds.add(runId);
-    stagedRuns.set(runId, record);
+    // Fail-closed durable PostgreSQL staging & deduplication (never falls back to process memory)
+    let stageResult: { inserted: boolean; duplicate: boolean; record: KaggleExperimentRun };
+    try {
+      stageResult = await store.stageRunAtomic({
+        record,
+        callerIp,
+        tenantScope,
+      });
+    } catch (err) {
+      console.error(
+        'Kaggle PostgreSQL staging failed (fail-closed):',
+        err instanceof Error ? err.message : String(err)
+      );
+      res.status(503).json({
+        error:
+          'Persistent Kaggle staging store is temporarily unavailable. Request rejected fail-closed without volatile fallback.',
+      });
+      return;
+    }
 
-    recordKaggleAudit({
-      event: 'RUN_ACCEPTED_STAGED',
-      runId,
-      statusCode: 202,
-      callerIp,
-      detail: `Accepted & verified Kaggle run "${runId}" (${record.experimentName}); replay-protected & staged for Firestore sync.`,
-    });
+    if (stageResult.duplicate || !stageResult.inserted) {
+      res.status(409).json({
+        error: `Duplicate runId "${runId}" rejected. Each Kaggle experiment run must use a unique runId.`,
+      });
+      return;
+    }
+
     shield.recordAudit({
       eventType: 'KAGGLE_AUTH_SUCCESS',
       severity: 'info',
@@ -345,45 +401,85 @@ export function createKaggleRouter(
       runId,
       collection: KAGGLE_COLLECTION_NAME,
       replayProtected: replayCheck.replayProtected,
-      storageMode: 'starter_tier_staged_awaiting_client_sync',
+      storageMode: 'postgresql_staged_awaiting_client_sync',
       firestoreServerWriteAvailable: false,
       notice:
-        'Payload authenticated, validated, deduplicated, and staged. Because this Firebase project is on the Google AI Studio Starter Tier, direct server-side Firestore Admin SDK writes are unavailable; open Kaggle Research Lab while signed in to commit staged runs to Firestore kaggle_runs, or upgrade your Firebase project in-place to a user-owned Google Cloud project.',
+        'Payload authenticated, validated, deduplicated, and durably staged in PostgreSQL. Open Kaggle Research Lab while signed in to commit staged runs to Firestore kaggle_runs, or upgrade your Firebase project in-place to a user-owned Google Cloud project.',
       run: record,
     });
   });
 
-  // Admin-only dashboard endpoint to view staged webhook runs & server audit trail
+  // Admin-only dashboard endpoint to view staged webhook runs & server audit trail from PostgreSQL
   router.get(
     '/staged',
     requireVerifiedAdmin,
-    (_req: KaggleAuthenticatedRequest, res: Response) => {
-      res.json({
-        stagedRuns: Array.from(stagedRuns.values()),
-        auditTrail: kaggleAuditTrail.slice(0, 30),
-      });
+    async (req: KaggleAuthenticatedRequest, res: Response) => {
+      const requestedScope =
+        typeof req.query.tenantScope === 'string' && req.query.tenantScope.trim()
+          ? req.query.tenantScope.trim()
+          : undefined;
+      try {
+        const [stagedRuns, auditTrail] = await Promise.all([
+          store.listStagedRuns(requestedScope, 100),
+          store.listAuditTrail(requestedScope, 30),
+        ]);
+        res.json({
+          stagedRuns,
+          auditTrail,
+          persistenceBackend: 'postgresql',
+        });
+      } catch (err) {
+        console.error(
+          'Failed to query PostgreSQL Kaggle staged runs:',
+          err instanceof Error ? err.message : String(err)
+        );
+        res.status(503).json({
+          error: 'Persistent Kaggle staging store is unavailable.',
+        });
+      }
     }
   );
 
-  // Admin-only endpoint to mark a staged webhook run as committed to Firestore
+  // Admin-only endpoint to mark a staged webhook run as committed to Firestore (keeps run_id deduplicated)
   router.post(
     '/staged/:runId/ack',
     requireVerifiedAdmin,
-    (req: KaggleAuthenticatedRequest, res: Response) => {
+    async (req: KaggleAuthenticatedRequest, res: Response) => {
       const runId = String(req.params.runId || '').trim();
-      if (!stagedRuns.has(runId)) {
-        res.status(404).json({ error: 'Staged run not found.' });
-        return;
+      const requestedScope =
+        typeof req.body?.tenantScope === 'string' && req.body.tenantScope.trim()
+          ? req.body.tenantScope.trim()
+          : undefined;
+      const actor = req.authUser?.email || req.authUser?.uid || 'admin';
+
+      try {
+        const acknowledged = await store.acknowledgeStagedRun({
+          runId,
+          acknowledgedBy: actor,
+          tenantScope: requestedScope,
+        });
+        if (!acknowledged) {
+          res.status(404).json({ error: 'Staged run not found.' });
+          return;
+        }
+        await safeRecordAudit({
+          event: 'RUN_SYNCED_TO_FIRESTORE',
+          runId,
+          statusCode: 200,
+          callerIp: req.ip || 'unknown',
+          tenantScope: requestedScope,
+          detail: `Verified admin ${actor} synced "${runId}" into Firestore kaggle_runs.`,
+        });
+        res.json({ ok: true, runId });
+      } catch (err) {
+        console.error(
+          'Failed to acknowledge PostgreSQL Kaggle staged run:',
+          err instanceof Error ? err.message : String(err)
+        );
+        res.status(503).json({
+          error: 'Persistent Kaggle staging store is unavailable.',
+        });
       }
-      stagedRuns.delete(runId);
-      recordKaggleAudit({
-        event: 'RUN_SYNCED_TO_FIRESTORE',
-        runId,
-        statusCode: 200,
-        callerIp: req.ip || 'unknown',
-        detail: `Verified admin ${req.authUser?.email || req.authUser?.uid} synced "${runId}" into Firestore kaggle_runs.`,
-      });
-      res.json({ ok: true, runId });
     }
   );
 

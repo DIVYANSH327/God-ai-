@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { redactFirestorePath, sanitizeClientErrorMessage } from '../lib/piiRedaction';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -17,11 +18,11 @@ export class ErrorBoundary extends React.Component<
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     const raw = error instanceof Error ? error.message : String(error);
-    return { hasError: true, errorMessage: raw };
+    return { hasError: true, errorMessage: sanitizeClientErrorMessage(raw) };
   }
 
-  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    console.error('AI GOD Application ErrorBoundary:', error, info.componentStack);
+  componentDidCatch(error: unknown, _info: React.ErrorInfo): void {
+    console.error('AI GOD Application ErrorBoundary:', sanitizeClientErrorMessage(error));
   }
 
   private handleReset = (): void => {
@@ -33,7 +34,7 @@ export class ErrorBoundary extends React.Component<
       return this.props.children;
     }
 
-    let parsedSummary = this.state.errorMessage;
+    let parsedSummary = sanitizeClientErrorMessage(this.state.errorMessage);
     try {
       const parsed = JSON.parse(this.state.errorMessage) as {
         error?: string;
@@ -41,7 +42,9 @@ export class ErrorBoundary extends React.Component<
         path?: string;
       };
       if (parsed && typeof parsed.error === 'string') {
-        parsedSummary = `${parsed.error}${parsed.operationType ? ` (operation: ${parsed.operationType}` : ''}${parsed.path ? `, path: ${parsed.path})` : parsed.operationType ? ')' : ''}`;
+        const cleanError = sanitizeClientErrorMessage(parsed.error);
+        const cleanPath = parsed.path ? redactFirestorePath(parsed.path) : null;
+        parsedSummary = `${cleanError}${parsed.operationType ? ` (operation: ${parsed.operationType}` : ''}${cleanPath ? `, path: ${cleanPath})` : parsed.operationType ? ')' : ''}`;
       }
     } catch {
       // Plain error message

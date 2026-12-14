@@ -15,6 +15,11 @@ import {
   getActiveMissionsForUser,
   runGodCommanderMission,
 } from './multiAgentOrchestrator.ts';
+import {
+  createEmergencyStopGuard,
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 
 export interface MultiAgentAuthenticatedRequest extends Request {
   authUser?: {
@@ -23,14 +28,23 @@ export interface MultiAgentAuthenticatedRequest extends Request {
   };
 }
 
+export interface MultiAgentRouterOptions {
+  emergencyStopStore?: EmergencyStopPolicyStore;
+}
+
 export function createMultiAgentRouter(
   requireVerifiedFirebaseUser: (
     req: MultiAgentAuthenticatedRequest,
     res: Response,
     next: NextFunction
-  ) => Promise<void>
+  ) => Promise<void>,
+  options?: MultiAgentRouterOptions
 ): express.Router {
   const router = express.Router();
+  const enforceEmergencyStop = createEmergencyStopGuard({
+    store: options?.emergencyStopStore ?? defaultEmergencyStopStore,
+    actionLabel: 'multi-agent mission execution',
+  });
 
   // Read-only non-sensitive registry & architecture metadata
   router.get('/registry', (_req: Request, res: Response) => {
@@ -67,6 +81,7 @@ export function createMultiAgentRouter(
   router.post(
     '/missions/execute',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: MultiAgentAuthenticatedRequest, res: Response) => {
       const uid = req.authUser!.uid;
       const body = req.body || {};
@@ -75,6 +90,7 @@ export function createMultiAgentRouter(
         const mission = await runGodCommanderMission({
           userId: uid,
           missionId: typeof body.missionId === 'string' ? body.missionId : undefined,
+          correlationId: typeof body.correlationId === 'string' ? body.correlationId : undefined,
           objective: typeof body.objective === 'string' ? body.objective : '',
           targetScope: typeof body.targetScope === 'string' ? body.targetScope : '',
           authorizedScopeConfirmed: Boolean(body.authorizedScopeConfirmed),
@@ -103,7 +119,7 @@ export function createMultiAgentRouter(
             body.budgetOverrides && typeof body.budgetOverrides === 'object'
               ? body.budgetOverrides
               : undefined,
-          emergencyStop: Boolean(body.emergencyStop),
+          emergencyStop: false,
         });
 
         res.json({

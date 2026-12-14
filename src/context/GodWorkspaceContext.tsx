@@ -406,6 +406,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
 
   // Live Firestore state (used when firebaseUser !== null)
   const [cloudProfile, setCloudProfile] = useState<UserProfileRecord | null>(null);
+  const [serverEmergencyStop, setServerEmergencyStop] = useState<boolean | null>(null);
   const [privateEmail, setPrivateEmail] = useState<string>('');
   const [cloudConversations, setCloudConversations] = useState<ConversationRecord[]>([]);
   const [cloudMessages, setCloudMessages] = useState<MessageRecord[]>([]);
@@ -454,6 +455,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       if (!user) {
         setBootstrapReadyUid(null);
         setCloudProfile(null);
+        setServerEmergencyStop(null);
         setPrivateEmail('');
         setCloudConversations([]);
         setCloudMessages([]);
@@ -559,6 +561,25 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
 
     const uid = firebaseUser.uid;
     const unsubs: Array<() => void> = [];
+    let cancelled = false;
+
+    // Synchronize authoritative server-persisted Emergency Stop policy
+    void firebaseUser
+      .getIdToken()
+      .then((idToken) =>
+        fetch('/api/system/emergency-stop', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+      )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { policy?: { engaged?: boolean } } | null) => {
+        if (!cancelled && data?.policy && typeof data.policy.engaged === 'boolean') {
+          setServerEmergencyStop(data.policy.engaged);
+        }
+      })
+      .catch(() => {
+        // Non-fatal UI sync; backend continues enforcing authoritative policy fail-closed
+      });
 
     // 1. UserProfile listener
     const userPath = `users/${uid}`;
@@ -684,6 +705,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     );
 
     return () => {
+      cancelled = true;
       for (const u of unsubs) u();
     };
   }, [firebaseUser, bootstrapReadyUid]);
@@ -809,18 +831,24 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   }, []);
 
   const activeProfile: UserProfileRecord = firebaseUser
-    ? cloudProfile || {
-        uid: firebaseUser.uid,
-        displayName: firebaseUser.displayName || 'Operator',
-        photoURL: firebaseUser.photoURL || '',
-        executionMode: 'cloud',
-        emergencyStop: false,
-        allowWebResearch: false,
-        allowFileAnalysis: true,
-        allowLocalBridge: false,
-        allowAutomationQueue: false,
-        createdAtMs: Date.now(),
-        updatedAtMs: Date.now(),
+    ? {
+        ...(cloudProfile || {
+          uid: firebaseUser.uid,
+          displayName: firebaseUser.displayName || 'Operator',
+          photoURL: firebaseUser.photoURL || '',
+          executionMode: 'cloud',
+          emergencyStop: false,
+          allowWebResearch: false,
+          allowFileAnalysis: true,
+          allowLocalBridge: false,
+          allowAutomationQueue: false,
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        }),
+        emergencyStop:
+          serverEmergencyStop !== null
+            ? serverEmergencyStop
+            : Boolean(cloudProfile?.emergencyStop),
       }
     : previewProfile;
 
@@ -1517,6 +1545,29 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       const uid = firebaseUser.uid;
       const userPath = `users/${uid}`;
       try {
+        // Authoritatively persist Emergency Stop policy on the server (PostgreSQL) first
+        const idToken = await firebaseUser.getIdToken();
+        const policyResp = await fetch('/api/system/emergency-stop', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            engaged,
+            scope: 'user',
+            reason: engaged
+              ? 'Operator engaged Emergency Stop kill-switch.'
+              : 'Operator released Emergency Stop kill-switch.',
+          }),
+        });
+        if (!policyResp.ok) {
+          const errBody = (await policyResp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || `Server Emergency Stop update failed (${policyResp.status}).`);
+        }
+        const policyData = (await policyResp.json()) as { policy?: { engaged?: boolean } };
+        setServerEmergencyStop(Boolean(policyData.policy?.engaged ?? engaged));
+
         await updateDoc(doc(db, 'users', uid), {
           emergencyStop: engaged,
           updatedAt: serverTimestamp(),
@@ -1526,8 +1577,8 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
           category: 'security',
           severity: engaged ? 'critical' : 'info',
           summary: engaged
-            ? 'Operator engaged Emergency Stop kill-switch. Active streams and tool dispatches halted.'
-            : 'Operator released Emergency Stop kill-switch. Normal GOD Core routing restored.',
+            ? 'Operator engaged server-enforced Emergency Stop kill-switch. Active streams and tool dispatches halted.'
+            : 'Operator released server-enforced Emergency Stop kill-switch. Normal GOD Core routing restored.',
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, userPath);

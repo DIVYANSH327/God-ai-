@@ -12,6 +12,11 @@ import {
   type DiscoveryPrioritizationPlan,
 } from '../shared/discoveryEngine.ts';
 import { createEnrollmentToken, upsertSentinelUser } from '../db/sentinelRepository.ts';
+import {
+  createEmergencyStopGuard,
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 
 export interface DiscoveryAuthenticatedRequest extends Request {
   authUser?: {
@@ -179,26 +184,30 @@ async function inspectPublicHttpFingerprint(hostname: string): Promise<string[]>
   return Array.from(new Set(indicators)).slice(0, 8);
 }
 
+export interface DiscoveryRouterOptions {
+  emergencyStopStore?: EmergencyStopPolicyStore;
+}
+
 export function createDiscoveryRouter(
   requireVerifiedFirebaseUser: (
     req: DiscoveryAuthenticatedRequest,
     res: Response,
     next: NextFunction
-  ) => Promise<void>
+  ) => Promise<void>,
+  options?: DiscoveryRouterOptions
 ): express.Router {
   const router = express.Router();
+  const enforceEmergencyStop = createEmergencyStopGuard({
+    store: options?.emergencyStopStore ?? defaultEmergencyStopStore,
+    actionLabel: 'asset discovery',
+  });
 
   // POST /api/discovery/public — live public DNS + Certificate Transparency + passive HTTP header discovery
   router.post(
     '/public',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: DiscoveryAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({
-          error: 'Emergency Stop is engaged. Release Emergency Stop before running discovery.',
-        });
-        return;
-      }
 
       const rawDomain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : '';
       const check = validatePublicCrawlTarget(rawDomain);
@@ -300,11 +309,8 @@ export function createDiscoveryRouter(
   router.post(
     '/gcp',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: DiscoveryAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
 
       const projectId =
         typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
@@ -440,11 +446,8 @@ export function createDiscoveryRouter(
   router.post(
     '/prioritize',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: DiscoveryAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
 
       const rawAssets = Array.isArray(req.body?.assets)
         ? (req.body.assets as DiscoveredAssetRecord[]).slice(0, 20)
@@ -542,11 +545,8 @@ ${JSON.stringify(compactAssets, null, 2)}`,
   router.post(
     '/enroll-prepare',
     requireVerifiedFirebaseUser,
+    enforceEmergencyStop,
     async (req: DiscoveryAuthenticatedRequest, res: Response) => {
-      if (req.body?.emergencyStop) {
-        res.status(423).json({ error: 'Emergency Stop is engaged.' });
-        return;
-      }
 
       const body = (req.body || {}) as {
         hostname?: string;

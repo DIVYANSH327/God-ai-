@@ -25,7 +25,7 @@ Seed (e.g. 20261206)
   │         │        800×600 RGBA rasterizer + node:zlib DEFLATE + CRC32 PNG chunks
   │         │        (bit-for-bit deterministic PNGs, zero native deps)
   │         │
-  │         └──► [3. 10-Category Question Generator & Independent Oracle]
+  │         └──► [3. 12-Category Question Generator & Independent Oracle]
   │                  (src/visionbench/questionOracle.ts)
   │                  Computes expected answers strictly from geometry;
   │                  rejects ambiguous candidates below geometric margins;
@@ -36,8 +36,8 @@ Seed (e.g. 20261206)
   (src/visionbench/visionAdapters.ts + src/visionbench/evaluator.ts)
   │  • GeminiVisionAdapter: sends ONLY PNG + question text (zero metadata leakage)
   │  • OfflinePipelineTestAdapter: clearly labeled simulated test harness
-  │  • Multi-strategy scorer: exact, normalized, numeric words, spatial synonyms, invalid detection
-  │  • Automated error classifier: 7 structured failure classes
+  │  • Multi-strategy scorer: exact, normalized, numeric words, spatial synonyms, distance tolerance (±0.75m), invalid detection
+  │  • Automated error classifier: 8 structured failure classes
   │
   ▼
 [5. Interactive Dashboard & Exporters]
@@ -59,12 +59,14 @@ Every task candidate is computed and independently re-verified by `recomputeOrac
 | `above_below_relation` | `dy = subject.center.y - reference.center.y` | Reject if `|dy| < 45px` |
 | `nearest_object` | Minimum Euclidean distance `hypot(dx, dy)` from robot | Reject if `d2 - d1 < 24px` |
 | `distance_comparison` | Compare `d(R1, A)` vs `d(R1, B)` | Reject if `|dA - dB| < 28px` |
+| `distance_estimation` | Center-to-center Euclidean distance in meters (`px / 40px/m`, tolerance `±0.75m`) | Reject if objects overlap or invalid coordinates |
+| `safe_zone_identification` | Bounding-box containment inside emerald safety zone `SZ*` | Reject if any object straddles zone boundary or zone has zero qualifying objects |
 | `obstacle_identification` | Unique corridor blocker (`obstacle`/`barrier`) or nearest hazard | Reject if grazing or multiple blockers / margin `< 24px` |
 | `path_blocked_or_clear` | Exact Liang-Barsky segment-to-AABB distance vs `robotRadiusPx` | Reject if clearance falls in `[r - 8px, r + 14px]` deadzone |
 | `target_object_location` | Quadrant relative to `(width/2, height/2)` | Reject if within `< 35px` of horizontal or vertical center axis |
 | `multi_step_spatial_reasoning` | Compositional 2-step (nearest box to `R1`, then left/right of `T1`) | Enforces BOTH Step 1 (`>=24px`) and Step 2 (`>=45px`) margins |
 
-In the default 24-scene dataset (`seed=20261206`), this automated filter generated **270 candidates**, verified **234 unambiguous tasks** (`8–10` per scene across `10/10` categories), and transparently logged **36 rejected borderline candidates**.
+In the default 24-scene v2.0.0 dataset (`seed=20261206`), this automated filter generated **344 candidates**, verified **284 unambiguous tasks** (`11–12` per scene across `12/12` categories), and transparently logged **60 rejected borderline/invalid candidates** (`17.4%` ambiguity rejection rate, `0.9%` invalid question rate). The bundled `SAMPLE_RESULTS.json` records **24 live Gemini Vision (`gemini-4-hydrogen`) evaluations** spanning **3 scenes** (`vb-scene-001` [12], `vb-scene-002` [11], `vb-scene-003` [1]) out of the 284 oracle-verified tasks (`24/24` correct under scoring tolerance; `23/24` exact matches + 1 distance estimate within `±0.75m`); the full 284-task dataset has not yet undergone live model evaluation.
 
 ---
 
@@ -86,4 +88,4 @@ VisionBench is strictly isolated inside:
 - `src/server/visionBenchRoutes.ts` (mounted at `/api/visionbench` via 2 lines in `server.ts`)
 - `src/views/VisionBenchView.tsx` (single navigation item in `src/App.tsx` and `src/shared/types.ts`)
 
-Zero changes were made to Quantum Shield (`quantumShieldCrypto.ts`, `quantumShieldRoutes.ts`), Firebase authentication (`authMiddleware.ts`), Cloud KMS / persistent security state stores, Sentinel, Kaggle, Voice, or Firestore security rules. All 75 pre-existing GOD-X TypeScript tests and 7 Sentinel Python tests continue to pass alongside 8 new VisionBench tests (**83/83 TS + 7/7 Python**).
+VisionBench routes at `/api/visionbench` enforce verified Firebase user authentication and per-user rate limiting alongside GOD-X's Phase 1–3 security controls (Quantum Shield, Cloud KMS / durable security state, PostgreSQL TLS, CSP/CORS, Emergency Stop, and 22-entity Firestore security rules). Automated test coverage runs across the full GOD-X suite (`npm test`, `npm run test:rules`, and `npm run test:python`).

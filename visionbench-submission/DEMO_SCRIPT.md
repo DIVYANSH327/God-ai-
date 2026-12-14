@@ -22,12 +22,12 @@
 
 ### Step 3–4: Multi-Category Question Generation & Independent Answer Oracle (`Scene Factory & Oracle`)
 - **Action:** Scroll down to the **Independent Oracle Tasks** table and **Automated Ambiguity Filter Log**.
-- **Talking Point:** *"No AI model ever generates our ground truth. Our independent geometric oracle computes answers across all 10 reasoning categories directly from scene coordinates and bounding boxes — and automatically rejects ambiguous borderline cases. Across 24 scenes, 270 candidates were generated, 234 passed independent verification, and 36 borderline cases were rejected."*
+- **Talking Point:** *"No AI model ever generates our ground truth. Our independent geometric oracle computes answers across all 12 reasoning categories directly from scene coordinates and bounding boxes — and automatically rejects ambiguous borderline cases. Across 24 scenes, 344 candidates were generated, 284 passed independent verification, and 60 borderline/invalid cases were rejected."*
 
 ### Step 5–7: Provider-Independent Evaluation & Category Metrics (`Model Evaluation`)
 - **Action:** Switch to the **Model Evaluation** tab.
 - **Talking Point:** *"VisionBench decouples model providers from benchmark logic. Live Gemini multimodal evaluations receive only the rendered PNG and question — zero metadata leakage. When no external API key is attached, our clearly labeled Offline Pipeline Test Harness lets us verify exact, normalized, numeric, spatial, and invalid-response scoring end-to-end without fabricating AI results."*
-- **Visual Proof:** Highlight the **Category-Wise Benchmark Breakdown** table (10 categories), the **Evaluated Responses** table, and **Experiment History**.
+- **Visual Proof:** Highlight the **Category-Wise Benchmark Breakdown** table (12 categories), the **Evaluated Responses** table (noting that the bundled `SAMPLE_RESULTS.json` covers 24 live Gemini evaluations across 3 scenes out of 284 oracle-verified tasks), and **Experiment History**.
 
 ### Step 8: Visual Error Analysis Workbench (`Error Analysis`)
 - **Action:** Switch to the **Error Analysis** tab and filter by **Hallucinated ID**, **Missed Obstacle**, and **Wrong Count**.

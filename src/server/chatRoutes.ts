@@ -9,6 +9,10 @@ import {
   SCHEMA_LIMITS,
   validateChatPrompt,
 } from '../shared/validation.ts';
+import {
+  defaultEmergencyStopStore,
+  type EmergencyStopPolicyStore,
+} from '../db/securityPolicyRepository.ts';
 import type { AuthMiddleware, AuthenticatedRequest } from './authMiddleware.ts';
 import {
   formatUpstreamGeminiError,
@@ -20,6 +24,7 @@ export interface GodCoreChatRouterOptions {
   requireVerifiedUser: AuthMiddleware;
   provider: IntelligenceProviderAdapter;
   timeoutMs?: number;
+  emergencyStopStore?: EmergencyStopPolicyStore;
 }
 
 const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
@@ -27,12 +32,13 @@ const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
 export function createGodCoreChatRouter(options: GodCoreChatRouterOptions): Router {
   const router = express.Router();
   const streamTimeoutMs = options.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS;
+  const emergencyStopStore = options.emergencyStopStore ?? defaultEmergencyStopStore;
 
   // Protected intent classification endpoint
   router.post(
     '/classify',
     options.requireVerifiedUser,
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt : '';
       const check = validateChatPrompt(rawPrompt);
       if (!check.valid) {
@@ -44,7 +50,17 @@ export function createGodCoreChatRouter(options: GodCoreChatRouterOptions): Rout
       const executionMode: ExecutionMode = ALLOWED_EXECUTION_MODES.includes(rawMode)
         ? rawMode
         : 'cloud';
-      const emergencyStop = Boolean(req.body?.emergencyStop);
+
+      let emergencyStop = false;
+      try {
+        const policy = await emergencyStopStore.getEffectiveState(req.authUser!.uid);
+        emergencyStop = policy.engaged;
+      } catch {
+        res.status(503).json({
+          error: 'Unable to verify authoritative Emergency Stop policy. Request blocked fail-closed.',
+        });
+        return;
+      }
 
       const classification = evaluateGodCoreRouting({
         prompt: check.sanitizedPrompt,
@@ -73,7 +89,17 @@ export function createGodCoreChatRouter(options: GodCoreChatRouterOptions): Rout
       const executionMode: ExecutionMode = ALLOWED_EXECUTION_MODES.includes(rawMode)
         ? rawMode
         : 'cloud';
-      const emergencyStop = Boolean(req.body?.emergencyStop);
+
+      let emergencyStop = false;
+      try {
+        const policy = await emergencyStopStore.getEffectiveState(req.authUser!.uid);
+        emergencyStop = policy.engaged;
+      } catch {
+        res.status(503).json({
+          error: 'Unable to verify authoritative Emergency Stop policy. Request blocked fail-closed.',
+        });
+        return;
+      }
 
       const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
       const sanitizedHistory: ChatTurnInput[] = [];
@@ -101,6 +127,7 @@ export function createGodCoreChatRouter(options: GodCoreChatRouterOptions): Rout
       if (routing.executedBy === 'blocked-emergency-stop') {
         res.status(423).json({
           error: routing.policyBlockedReason,
+          emergencyStop: true,
           classification: routing,
         });
         return;
