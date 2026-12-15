@@ -164,6 +164,13 @@ export const TOOL_HUB_MODULES: ReadonlyArray<ToolHubModule> = [
   },
   // Integrations & System
   {
+    id: 'server_intelligence',
+    title: 'Server Intelligence',
+    summary:
+      'Universal Server Installer, multi-platform adapters (Windows/Linux/macOS/SSH/Docker), AI Diagnosis, Policy-Controlled Repair, and Self-Healing Automation.',
+    category: 'system_integrations',
+  },
+  {
     id: 'integrations',
     title: 'External Connectors',
     summary: 'Human-approved external integrations and scope allowlists.',

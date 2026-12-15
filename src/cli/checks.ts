@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { resolveBindConfig, resolveDefaultArtexDir } from '../server/localRuntime';
-import { isTcpPortOpen, type HealthProbePayload } from './runtimeState';
+import { resolveBindConfig, resolveDefaultArtexDir } from '../server/localRuntime.ts';
+import { isTcpPortOpen, type HealthProbePayload } from './runtimeState.ts';
 
 export interface CommandProbeResult {
   available: boolean;
@@ -30,6 +30,176 @@ export interface DoctorCheckItem {
   status: 'pass' | 'warn' | 'fail';
   detail: string;
   remediation?: string;
+}
+
+export interface DependencyEngineConstraint {
+  packageName: string;
+  version: string;
+  nodeEngine: string;
+}
+
+export interface RuntimeCompatibilityReport {
+  nodeVersion: string;
+  nodeMajor: number;
+  nodeMinor: number;
+  nodeIsPrerelease: boolean;
+  nodeStatus: 'supported' | 'warning-prerelease' | 'warning-below-recommended' | 'unsupported';
+  nodeSupportedRange: string;
+  nodeRecommendedRange: string;
+  nodeConstraintSources: DependencyEngineConstraint[];
+  nodeMessage: string;
+  pythonVersion: string | null;
+  pythonStatus: 'supported' | 'warning-untested' | 'missing';
+  pythonRecommendedRange: string;
+  pythonMessage: string;
+}
+
+function parseMajorMinor(version: string): { major: number; minor: number; isPrerelease: boolean } {
+  const cleaned = version.trim().replace(/^v/i, '');
+  const match = cleaned.match(/^(\d+)\.(\d+)/);
+  const major = match ? Number.parseInt(match[1], 10) : 0;
+  const minor = match ? Number.parseInt(match[2], 10) : 0;
+  const isPrerelease = /-(?:alpha|beta|nightly|rc|pre|dev)/i.test(cleaned);
+  return { major, minor, isPrerelease };
+}
+
+/**
+ * Reads actual `engines.node` declarations from installed project dependencies
+ * so runtime compatibility reports are grounded in real package constraints
+ * rather than assuming `>=20` is sufficient.
+ */
+export function inspectDependencyNodeEngines(projectRoot: string): DependencyEngineConstraint[] {
+  const packages = ['vite', 'firebase-admin', '@google/genai', 'eslint', 'tsx', 'esbuild', 'express'];
+  const constraints: DependencyEngineConstraint[] = [];
+  for (const pkg of packages) {
+    const pkgJsonPath = path.join(projectRoot, 'node_modules', ...pkg.split('/'), 'package.json');
+    if (!fs.existsSync(pkgJsonPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+        version?: string;
+        engines?: { node?: string };
+      };
+      if (parsed.engines?.node) {
+        constraints.push({
+          packageName: pkg,
+          version: parsed.version || 'unknown',
+          nodeEngine: parsed.engines.node,
+        });
+      }
+    } catch {
+      // Ignore unreadable package metadata
+    }
+  }
+  return constraints;
+}
+
+/**
+ * Evaluates actual Node.js and Python runtime compatibility against GOD-X's
+ * installed dependency constraints (`firebase-admin >=22`, `@google/genai >=22.0.0`,
+ * `vite ^20.19.0 || >=22.12.0`, `eslint ^20.19.0 || ^22.13.0 || >=24`).
+ */
+export function evaluateRuntimeCompatibility(
+  projectRoot: string,
+  options?: {
+    nodeVersion?: string;
+    pythonVersion?: string | null;
+  }
+): RuntimeCompatibilityReport {
+  const nodeVersion = (options?.nodeVersion ?? process.versions.node).replace(/^v/i, '');
+  const parsedNode = parseMajorMinor(nodeVersion);
+  const constraints = inspectDependencyNodeEngines(projectRoot);
+  const nodeSupportedRange = '>=22.13.0 <25.0.0 (stable LTS)';
+  const nodeRecommendedRange = 'Node.js 22.13+ LTS (or 24.x LTS)';
+
+  let nodeStatus: RuntimeCompatibilityReport['nodeStatus'] = 'supported';
+  let nodeMessage = `v${nodeVersion} satisfies tested GOD-X dependency engines (${nodeSupportedRange}).`;
+
+  if (parsedNode.major < 20) {
+    nodeStatus = 'unsupported';
+    nodeMessage = `v${nodeVersion} is unsupported. Installed packages (firebase-admin, @google/genai, vite, eslint) require ${nodeRecommendedRange}.`;
+  } else if (parsedNode.isPrerelease || parsedNode.major >= 26) {
+    nodeStatus = 'warning-prerelease';
+    nodeMessage = `v${nodeVersion} is an untested/prerelease Node.js build. Dependencies require >=22.13.0 and are verified on ${nodeRecommendedRange}.`;
+  } else if (parsedNode.major < 22 || (parsedNode.major === 22 && parsedNode.minor < 13)) {
+    nodeStatus = 'warning-below-recommended';
+    nodeMessage = `v${nodeVersion} is below dependency engine minimums (firebase-admin >=22, @google/genai >=22.0.0, eslint >=22.13.0). Recommended: ${nodeRecommendedRange}.`;
+  }
+
+  let pythonVersion: string | null = options?.pythonVersion ?? null;
+  if (pythonVersion === null && options?.pythonVersion === undefined) {
+    const pyProbe = probePython3Version(projectRoot);
+    pythonVersion = pyProbe.available && pyProbe.version ? pyProbe.version : null;
+  }
+
+  const pythonRecommendedRange = 'Python 3.11 – 3.13 (stable)';
+  let pythonStatus: RuntimeCompatibilityReport['pythonStatus'] = 'missing';
+  let pythonMessage = 'Python 3 not found on PATH (only required for Sentinel Python agent/tests).';
+
+  if (pythonVersion) {
+    const pyMatch = pythonVersion.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+    const pyMajor = pyMatch ? Number.parseInt(pyMatch[1], 10) : 0;
+    const pyMinor = pyMatch ? Number.parseInt(pyMatch[2], 10) : 0;
+    const pyPrerelease = /(?:a\d+|b\d+|rc\d+|alpha|beta|dev)/i.test(pythonVersion);
+    if (pyMajor === 3 && pyMinor >= 10 && pyMinor <= 13 && !pyPrerelease) {
+      pythonStatus = 'supported';
+      pythonMessage = `${pythonVersion} is within the tested Sentinel agent range (${pythonRecommendedRange}).`;
+    } else {
+      pythonStatus = 'warning-untested';
+      pythonMessage = `${pythonVersion} is outside the tested Sentinel range (${pythonRecommendedRange}); verify stdlib behavior or use ${pythonRecommendedRange}.`;
+    }
+  }
+
+  return {
+    nodeVersion,
+    nodeMajor: parsedNode.major,
+    nodeMinor: parsedNode.minor,
+    nodeIsPrerelease: parsedNode.isPrerelease,
+    nodeStatus,
+    nodeSupportedRange,
+    nodeRecommendedRange,
+    nodeConstraintSources: constraints,
+    nodeMessage,
+    pythonVersion,
+    pythonStatus,
+    pythonRecommendedRange,
+    pythonMessage,
+  };
+}
+
+/**
+ * Verifies that `/api/health` is actually registered in `server.ts` rather than
+ * assuming the health route exists.
+ */
+export function verifyHealthRouteDefined(projectRoot: string): {
+  exists: boolean;
+  serverFileExists: boolean;
+  detail: string;
+} {
+  const serverPath = path.join(projectRoot, 'server.ts');
+  if (!fs.existsSync(serverPath)) {
+    return {
+      exists: false,
+      serverFileExists: false,
+      detail: `server.ts not found in ${projectRoot}`,
+    };
+  }
+  try {
+    const source = fs.readFileSync(serverPath, 'utf8');
+    const hasRoute = /app\.get\(\s*['"]\/api\/health['"]/.test(source);
+    return {
+      exists: hasRoute,
+      serverFileExists: true,
+      detail: hasRoute
+        ? 'Verified GET /api/health route definition in server.ts'
+        : 'GET /api/health route definition was not found in server.ts',
+    };
+  } catch (err) {
+    return {
+      exists: false,
+      serverFileExists: true,
+      detail: `Failed to inspect server.ts: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 export function resolveTsxCliPath(projectRoot: string): string | null {
@@ -649,29 +819,30 @@ export async function runDoctorDiagnostics(
     detail: `${os.platform()} (${os.arch()}) — ${os.release()}`,
   });
 
-  // 2. Node.js version
-  const nodeVersion = process.versions.node;
-  const nodeMajor = Number.parseInt(nodeVersion.split('.')[0] || '0', 10);
-  const isPrereleaseNode = /-(?:alpha|beta|nightly|rc|pre)/i.test(nodeVersion);
-  if (nodeMajor < 20) {
+  // 2. Node.js & Python runtime compatibility against actual dependency engine ranges
+  const compat = evaluateRuntimeCompatibility(projectRoot);
+  if (compat.nodeStatus === 'unsupported') {
     checks.push({
       name: 'Node.js Runtime',
       status: 'fail',
-      detail: `v${nodeVersion} is below Node.js 20`,
-      remediation: 'Install Node.js 22 LTS from https://nodejs.org/',
+      detail: compat.nodeMessage,
+      remediation: `Install ${compat.nodeRecommendedRange} from https://nodejs.org/ (do not auto-upgrade without approval).`,
     });
-  } else if (isPrereleaseNode) {
+  } else if (
+    compat.nodeStatus === 'warning-prerelease' ||
+    compat.nodeStatus === 'warning-below-recommended'
+  ) {
     checks.push({
       name: 'Node.js Runtime',
       status: 'warn',
-      detail: `v${nodeVersion} (prerelease build detected; Node.js 22 LTS recommended for Windows stability)`,
-      remediation: 'If native modules or loaders behave unpredictably, switch to Node.js 22 LTS.',
+      detail: compat.nodeMessage,
+      remediation: `Recommended stable runtime: ${compat.nodeRecommendedRange}.`,
     });
   } else {
     checks.push({
       name: 'Node.js Runtime',
       status: 'pass',
-      detail: `v${nodeVersion} (meets >= 20 requirement)`,
+      detail: compat.nodeMessage,
     });
   }
 
@@ -688,7 +859,7 @@ export async function runDoctorDiagnostics(
         }
   );
 
-  // 4. Dependencies
+  // 4. Dependencies & /api/health route verification
   const deps = checkRequiredDependencies(projectRoot);
   checks.push(
     deps.ok
@@ -698,6 +869,18 @@ export async function runDoctorDiagnostics(
           status: 'fail',
           detail: `Missing packages: ${deps.missing.join(', ')}`,
           remediation: 'Run `godx install` or `npm install`.',
+        }
+  );
+
+  const healthRouteCheck = verifyHealthRouteDefined(projectRoot);
+  checks.push(
+    healthRouteCheck.exists
+      ? { name: 'Health Route (/api/health)', status: 'pass', detail: healthRouteCheck.detail }
+      : {
+          name: 'Health Route (/api/health)',
+          status: 'fail',
+          detail: healthRouteCheck.detail,
+          remediation: 'Restore the GET /api/health handler in server.ts.',
         }
   );
 
@@ -729,15 +912,14 @@ export async function runDoctorDiagnostics(
   });
 
   // 7. Python 3 (Sentinel Agent tests)
-  const pyProbe = probePython3Version(projectRoot);
   checks.push(
-    pyProbe.available
-      ? { name: 'Python 3 (Sentinel)', status: 'pass', detail: `${pyProbe.version} (${pyProbe.command})` }
+    compat.pythonStatus === 'supported'
+      ? { name: 'Python 3 (Sentinel)', status: 'pass', detail: compat.pythonMessage }
       : {
           name: 'Python 3 (Sentinel)',
           status: 'warn',
-          detail: 'Python 3 not found on PATH (only required for Sentinel Python agent/tests)',
-          remediation: 'Install Python 3.11+ if running Sentinel endpoint agent tests.',
+          detail: compat.pythonMessage,
+          remediation: `Recommended stable range: ${compat.pythonRecommendedRange}.`,
         }
   );
 

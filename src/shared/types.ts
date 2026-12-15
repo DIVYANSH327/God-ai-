@@ -24,6 +24,7 @@ export type NavSection =
   | 'security'
   | 'automation'
   | 'my_llm'
+  | 'server_intelligence'
   | 'tools'
   | 'settings';
 

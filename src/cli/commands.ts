@@ -4,15 +4,15 @@ import {
   DEFAULT_LOCAL_BIND_HOST,
   resolveBindConfig,
   resolveDefaultArtexDir,
-} from '../server/localRuntime';
+} from '../server/localRuntime.ts';
 import {
   inspectEnvConfiguration,
   inspectImplementedModules,
   probeNpmVersion,
   readPackageMeta,
   runDoctorDiagnostics,
-} from './checks';
-import { redactSecrets } from './redact';
+} from './checks.ts';
+import { redactSecrets } from './redact.ts';
 import {
   clearServerState,
   getLogFilePath,
@@ -21,20 +21,30 @@ import {
   probeGodxSystemInfo,
   readServerState,
   resolveRuntimeDir,
-} from './runtimeState';
+} from './runtimeState.ts';
 import {
   readRedactedLogTail,
   runNpmLifecycleTask,
   startGodxServer,
   stopGodxServer,
-} from './serverControl';
+} from './serverControl.ts';
 import {
   createStyler,
   detectTerminalCapabilities,
   formatElapsed,
   renderBanner,
   type OutputWriter,
-} from './ui';
+} from './ui.ts';
+import {
+  planSafeUninstall,
+  resolveInstalledVersionSummary,
+  rollbackSafeUpdate,
+  runCliRepair,
+  runSafeUninstall,
+  runSafeUpdate,
+  runUniversalInstall,
+  type InstallMode,
+} from './universalInstaller.ts';
 
 export const SUPPORTED_COMMANDS = [
   'help',
@@ -49,6 +59,9 @@ export const SUPPORTED_COMMANDS = [
   'doctor',
   'build',
   'install',
+  'update',
+  'uninstall',
+  'repair',
 ] as const;
 
 export type GodxCommand = (typeof SUPPORTED_COMMANDS)[number] | 'menu';
@@ -60,11 +73,25 @@ export interface ParsedCliArgs {
     port?: number;
     noBrowser: boolean;
     detach: boolean;
+    foreground: boolean;
     lines: number;
     follow: boolean;
     json: boolean;
     help: boolean;
     version: boolean;
+    mode?: InstallMode;
+    noStart: boolean;
+    skipDeps: boolean;
+    installService: boolean;
+    approvePrivileged: boolean;
+    source?: string;
+    manifest?: string;
+    rollback?: string;
+    confirmUninstall: boolean;
+    purgeUserData: boolean;
+    apply: boolean;
+    approve: boolean;
+    yes: boolean;
   };
   positional: string[];
   error?: string;
@@ -74,11 +101,21 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const flags: ParsedCliArgs['flags'] = {
     noBrowser: false,
     detach: false,
+    foreground: false,
     lines: 80,
     follow: false,
     json: false,
     help: false,
     version: false,
+    noStart: false,
+    skipDeps: false,
+    installService: false,
+    approvePrivileged: false,
+    confirmUninstall: false,
+    purgeUserData: false,
+    apply: false,
+    approve: false,
+    yes: false,
   };
   const positional: string[] = [];
 
@@ -92,10 +129,59 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       flags.noBrowser = true;
     } else if (arg === '--detach' || arg === '-d') {
       flags.detach = true;
+    } else if (arg === '--foreground') {
+      flags.foreground = true;
     } else if (arg === '--follow' || arg === '-f') {
       flags.follow = true;
     } else if (arg === '--json') {
       flags.json = true;
+    } else if (arg === '--no-start') {
+      flags.noStart = true;
+    } else if (arg === '--skip-deps') {
+      flags.skipDeps = true;
+    } else if (arg === '--install-service') {
+      flags.installService = true;
+    } else if (arg === '--approve-privileged') {
+      flags.approvePrivileged = true;
+    } else if (arg === '--confirm-uninstall') {
+      flags.confirmUninstall = true;
+    } else if (arg === '--purge-user-data') {
+      flags.purgeUserData = true;
+    } else if (arg === '--apply') {
+      flags.apply = true;
+    } else if (arg === '--approve') {
+      flags.approve = true;
+    } else if (arg === '--yes' || arg === '-y') {
+      flags.yes = true;
+    } else if (arg === '--mode' || arg.startsWith('--mode=')) {
+      const value = (arg.includes('=') ? arg.slice('--mode='.length) : argv[++i])?.toLowerCase();
+      if (value !== 'laptop' && value !== 'server' && value !== 'development') {
+        return {
+          command: 'help',
+          flags,
+          positional,
+          error: `Invalid --mode value "${value ?? ''}". Choose laptop, server, or development.`,
+        };
+      }
+      flags.mode = value;
+    } else if (arg === '--source' || arg.startsWith('--source=')) {
+      const value = arg.includes('=') ? arg.slice('--source='.length) : argv[++i];
+      if (!value) {
+        return { command: 'help', flags, positional, error: 'Missing value for --source.' };
+      }
+      flags.source = value;
+    } else if (arg === '--manifest' || arg.startsWith('--manifest=')) {
+      const value = arg.includes('=') ? arg.slice('--manifest='.length) : argv[++i];
+      if (!value) {
+        return { command: 'help', flags, positional, error: 'Missing value for --manifest.' };
+      }
+      flags.manifest = value;
+    } else if (arg === '--rollback' || arg.startsWith('--rollback=')) {
+      const value = arg.includes('=') ? arg.slice('--rollback='.length) : argv[++i];
+      if (!value) {
+        return { command: 'help', flags, positional, error: 'Missing value for --rollback.' };
+      }
+      flags.rollback = value;
     } else if (arg === '--host' || arg.startsWith('--host=')) {
       const value = arg.includes('=') ? arg.slice('--host='.length) : argv[++i];
       if (!value) {
@@ -131,6 +217,15 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }
   if (flags.version && positional.length === 0) {
     return { command: 'version', flags, positional };
+  }
+
+  if (flags.foreground && flags.detach) {
+    return {
+      command: 'help',
+      flags,
+      positional,
+      error: 'Cannot combine --foreground and --detach. Choose one execution mode.',
+    };
   }
 
   const command = positional[0]?.toLowerCase() || 'menu';
@@ -180,12 +275,14 @@ export function renderHelpText(
   const s = createStyler(caps.useColor);
   const meta = readPackageMeta(projectRoot);
   const lines = [
-    renderBanner(caps, `GOD-X CLI  v${meta.version} — Local Intelligence Control`),
+    renderBanner(caps, `GOD-X CLI  v${meta.version} — Universal Installer & Local Control`),
     `  ${s.bold('USAGE')}`,
     `    godx <command> [options]`,
     '',
     `  ${s.bold('CORE COMMANDS')}`,
     `    ${s.cyan('godx')}               Open interactive command menu (TTY) or status summary`,
+    `    ${s.cyan('godx install')}       Run 8-step Universal Installer (--mode laptop|server|development)`,
+    `    ${s.cyan('godx doctor')}        Diagnose OS, Node/Python runtimes, deps, config, ports, security`,
     `    ${s.cyan('godx start')}         Verify system, start local server, check health, open dashboard`,
     `    ${s.cyan('godx stop')}          Gracefully stop the running local GOD-X server`,
     `    ${s.cyan('godx restart')}       Restart the local GOD-X server cleanly`,
@@ -193,23 +290,36 @@ export function renderHelpText(
     `    ${s.cyan('godx health')}        Run live HTTP health check against /api/health`,
     `    ${s.cyan('godx modules')}       List verified GOD-X modules and runtime modes`,
     `    ${s.cyan('godx logs')}          Display redacted local server logs (--lines <n>, --follow)`,
-    `    ${s.cyan('godx doctor')}        Run full Windows/Linux system & dependency diagnostics`,
+    `    ${s.cyan('godx repair')}        Diagnose & apply policy-approved repairs (--apply --approve)`,
+    `    ${s.cyan('godx update')}        Backup, verify SHA-256 manifest, update, or --rollback <id>`,
+    `    ${s.cyan('godx uninstall')}     Preview removal (preserves user data) and uninstall safely`,
     `    ${s.cyan('godx build')}         Build production frontend assets (\`npm run build\`)`,
-    `    ${s.cyan('godx install')}       Install project dependencies (\`npm install\`)`,
-    `    ${s.cyan('godx version')}       Show GOD-X, Node.js, npm, and OS version details`,
+    `    ${s.cyan('godx version')}       Show installed & supported runtime versions`,
     `    ${s.cyan('godx help')}          Show this command reference`,
     '',
     `  ${s.bold('OPTIONS')}`,
-    `    --port <number>    Override local HTTP port (default: 3000)`,
-    `    --host <address>   Override bind address (default: 127.0.0.1)`,
-    `    --no-browser       Do not auto-open browser on \`godx start\``,
-    `    --detach, -d       Run server in background and return to prompt`,
-    `    --lines <number>   Number of log lines to display (default: 80)`,
-    `    --follow, -f       Stream new redacted log lines until Ctrl+C`,
-    `    --json             Output machine-readable JSON (status, health, modules, doctor, version)`,
+    `    --mode <mode>          Install mode: laptop (default) | server | development`,
+    `    --port <number>        Override local HTTP port (default: 3000)`,
+    `    --host <address>       Override bind address (default: 127.0.0.1)`,
+    `    --foreground           Keep server attached and stream live redacted startup diagnostics`,
+    `    --detach, -d           Run server in background and return to prompt`,
+    `    --no-browser           Do not auto-open browser on \`godx start\``,
+    `    --no-start             Complete \`godx install\` without starting the background server`,
+    `    --skip-deps            Skip package installation if node_modules is already installed`,
+    `    --install-service      Generate/install systemd unit in server mode (requires --approve-privileged)`,
+    `    --source <dir>         Verified source directory for \`godx update\``,
+    `    --manifest <file>      SHA-256 checksum manifest file for \`godx update\``,
+    `    --rollback <id>        Roll back an update backup or repair job`,
+    `    --confirm-uninstall    Explicitly confirm \`godx uninstall\``,
+    `    --purge-user-data      Also remove .env, backups, and logs during confirmed uninstall`,
+    `    --apply --approve      Approve and execute safe repairs via \`godx repair\``,
+    `    --lines <number>       Number of log lines to display (default: 80)`,
+    `    --follow, -f           Stream new redacted log lines until Ctrl+C`,
+    `    --json                 Output machine-readable JSON`,
     '',
-    `  ${s.bold('WINDOWS 10/11 QUICK START')}`,
-    `    npm link           Register \`godx\` globally for CMD & PowerShell`,
+    `  ${s.bold('QUICK START')}`,
+    `    godx install       Verify host, configure .env (127.0.0.1), and test runtime`,
+    `    godx doctor        Run full cross-platform diagnostics`,
     `    godx start         Launch GOD-X at http://127.0.0.1:3000`,
     '',
   ];
@@ -230,10 +340,11 @@ async function runInteractiveMenu(ctx: CliExecutionContext): Promise<number> {
     writer.write(
       [
         `  ${s.bold('Quick Commands:')}`,
+        `    ${s.cyan('godx install')}   Run 8-step Universal Installer (laptop/server/development)`,
         `    ${s.cyan('godx start')}     Initialize, verify health, and open http://127.0.0.1:3000`,
         `    ${s.cyan('godx doctor')}    Inspect Node.js, dependencies, ports, and configuration`,
+        `    ${s.cyan('godx repair')}    Run AI & deterministic diagnosis within approved policy`,
         `    ${s.cyan('godx status')}    Check local GOD-X runtime state`,
-        `    ${s.cyan('godx modules')}   View implemented GOD-X modules`,
         `    ${s.cyan('godx help')}      Show full command list & options`,
         '',
       ].join('\n')
@@ -242,11 +353,11 @@ async function runInteractiveMenu(ctx: CliExecutionContext): Promise<number> {
   }
 
   const menuChoices: Array<{ key: string; command: string; label: string }> = [
-    { key: '1', command: 'start', label: 'Start GOD-X & open local dashboard (http://127.0.0.1:3000)' },
-    { key: '2', command: 'status', label: 'Check GOD-X runtime status' },
-    { key: '3', command: 'health', label: 'Run live HTTP health check' },
-    { key: '4', command: 'modules', label: 'Inspect verified GOD-X modules' },
-    { key: '5', command: 'doctor', label: 'Run system & environment diagnostics' },
+    { key: '1', command: 'install', label: 'Install & configure GOD-X (8-step Universal Installer)' },
+    { key: '2', command: 'start', label: 'Start GOD-X & open local dashboard (http://127.0.0.1:3000)' },
+    { key: '3', command: 'status', label: 'Check GOD-X runtime status' },
+    { key: '4', command: 'doctor', label: 'Run system & environment diagnostics' },
+    { key: '5', command: 'repair', label: 'Diagnose & repair issues safely' },
     { key: '6', command: 'logs', label: 'View recent redacted server logs' },
     { key: '7', command: 'stop', label: 'Stop running local GOD-X server' },
     { key: '0', command: 'exit', label: 'Exit' },
@@ -296,13 +407,17 @@ export async function executeCli(argv: string[], ctx: CliExecutionContext): Prom
       return 0;
 
     case 'version': {
-      const meta = readPackageMeta(ctx.projectRoot);
+      const summary = resolveInstalledVersionSummary(ctx.projectRoot, env);
       const npmProbe = probeNpmVersion(ctx.projectRoot, { env });
       const payload = {
-        name: meta.name,
-        version: meta.version,
+        name: summary.name,
+        version: summary.installedVersion,
         node: process.versions.node,
+        supportedNodeRange: summary.supportedNodeRange,
+        supportedPythonRange: summary.supportedPythonRange,
         npm: npmProbe.version || 'unavailable',
+        lockfileStrategy: summary.lockfileStrategy,
+        availableUpdateNote: summary.availableUpdateNote,
         platform: process.platform,
         arch: process.arch,
       };
@@ -312,9 +427,12 @@ export async function executeCli(argv: string[], ctx: CliExecutionContext): Prom
         writer.write(
           [
             `GOD-X CLI v${payload.version}`,
-            `  Node.js  : v${payload.node}`,
-            `  npm      : ${payload.npm}`,
-            `  Platform : ${payload.platform} (${payload.arch})`,
+            `  Node.js          : v${payload.node} (supported: ${payload.supportedNodeRange})`,
+            `  npm              : ${payload.npm}`,
+            `  Python (Sentinel): ${payload.supportedPythonRange}`,
+            `  Lockfile         : ${payload.lockfileStrategy}`,
+            `  Updates          : ${payload.availableUpdateNote}`,
+            `  Platform         : ${payload.platform} (${payload.arch})`,
             '',
           ].join('\n')
         );
@@ -329,6 +447,7 @@ export async function executeCli(argv: string[], ctx: CliExecutionContext): Prom
         port: flags.port,
         noBrowser: flags.noBrowser,
         detach: flags.detach,
+        foreground: flags.foreground,
         env,
         writer,
       });
@@ -358,6 +477,7 @@ export async function executeCli(argv: string[], ctx: CliExecutionContext): Prom
         port: flags.port,
         noBrowser: flags.noBrowser,
         detach: flags.detach,
+        foreground: flags.foreground,
         env,
         writer,
       });
@@ -582,19 +702,178 @@ export async function executeCli(argv: string[], ctx: CliExecutionContext): Prom
       );
 
     case 'install': {
-      const code = await runNpmLifecycleTask(
-        ctx.projectRoot,
-        'Installing GOD-X dependencies',
-        ['install'],
-        writer,
-        env
-      );
-      if (code === 0) {
-        writer.write(
-          `  ${s.cyan('[i]')} Tip: Run \`npm link\` once to register \`godx\` globally in Windows CMD & PowerShell.\n`
-        );
+      const res = await runUniversalInstall({
+        projectRoot: ctx.projectRoot,
+        mode: flags.mode ?? 'laptop',
+        host: flags.host,
+        port: flags.port,
+        env,
+        writer: flags.json ? { write: () => {} } : writer,
+        skipDeps: flags.skipDeps,
+        noStart: flags.noStart,
+        installService: flags.installService,
+        approvePrivileged: flags.approvePrivileged,
+      });
+      if (flags.json) {
+        writer.write(`${JSON.stringify(res, null, 2)}\n`);
       }
-      return code;
+      return res.exitCode;
+    }
+
+    case 'update': {
+      if (flags.rollback) {
+        const rb = rollbackSafeUpdate({ backupId: flags.rollback, env });
+        if (flags.json) {
+          writer.write(`${JSON.stringify(rb, null, 2)}\n`);
+        } else if (rb.ok) {
+          writer.write(
+            `  ${s.green('[OK]')} Rolled back backup ${flags.rollback}: restored ${rb.restoredFiles.length} file(s), removed ${rb.removedNewFiles.length} newly added file(s).\n`
+          );
+        } else {
+          writer.write(`  ${s.red('[FAIL]')} ${rb.error}\n`);
+        }
+        return rb.ok ? 0 : 1;
+      }
+
+      if (!flags.source || !flags.manifest) {
+        const msg =
+          'Safe update requires both `--source <verified-dir>` and `--manifest <sha256-manifest>`. GOD-X never downloads unverified or unpinned code.';
+        if (flags.json) {
+          writer.write(`${JSON.stringify({ ok: false, error: msg }, null, 2)}\n`);
+        } else {
+          writer.write(
+            [
+              `  ${s.yellow('[!]')} ${msg}`,
+              `  ${s.dim('Example: godx update --source ./extracted-release --manifest ./PHASE2_HANDOFF_MANIFEST.json')}`,
+              `  ${s.dim('Rollback: godx update --rollback <backup-id>')}`,
+              '',
+            ].join('\n')
+          );
+        }
+        return 1;
+      }
+
+      const updateRes = await runSafeUpdate({
+        projectRoot: ctx.projectRoot,
+        sourceDir: flags.source,
+        manifestPath: flags.manifest,
+        env,
+      });
+      if (flags.json) {
+        writer.write(`${JSON.stringify(updateRes, null, 2)}\n`);
+      } else if (updateRes.ok) {
+        writer.write(
+          [
+            `  ${s.green('[OK]')} Updated ${updateRes.updatedFiles.length} verified file(s).`,
+            `  ${s.dim(`Backup ID (for rollback): ${updateRes.backupId}`)}`,
+            `  ${s.cyan('Next:')} Run \`godx doctor\` and \`godx restart\` to verify live health.`,
+            '',
+          ].join('\n')
+        );
+      } else {
+        writer.write(`  ${s.red('[FAIL]')} ${updateRes.error}\n`);
+      }
+      return updateRes.ok ? 0 : 1;
+    }
+
+    case 'uninstall': {
+      const plan = planSafeUninstall({
+        projectRoot: ctx.projectRoot,
+        env,
+        purgeUserData: flags.purgeUserData,
+      });
+
+      if (!flags.confirmUninstall) {
+        if (flags.json) {
+          writer.write(
+            `${JSON.stringify({ ok: false, requiresConfirmation: true, plan }, null, 2)}\n`
+          );
+          return 1;
+        }
+        writer.write(
+          [
+            '',
+            `  ${s.bold('GOD-X Safe Uninstall Preview')}`,
+            `  Items scheduled for removal (${plan.willRemove.length}):`,
+            ...(plan.willRemove.length > 0
+              ? plan.willRemove.map((p) => `    - ${p}`)
+              : ['    (no build or temporary state files present)']),
+            `  User data preserved (${plan.willPreserveUserData.length}):`,
+            ...(plan.willPreserveUserData.length > 0
+              ? plan.willPreserveUserData.map((p) => `    + ${p}`)
+              : ['    (none detected)']),
+            '',
+            `  ${s.yellow('[!]')} Confirmation required. Re-run with \`godx uninstall --confirm-uninstall\` to proceed.`,
+            `  ${s.dim('User data (.env, backups, logs) is preserved unless you also pass --purge-user-data.')}`,
+            '',
+          ].join('\n')
+        );
+        return 1;
+      }
+
+      const uninstallRes = await runSafeUninstall({
+        projectRoot: ctx.projectRoot,
+        env,
+        confirmed: true,
+        purgeUserData: flags.purgeUserData,
+        writer: flags.json ? { write: () => {} } : writer,
+      });
+      if (flags.json) {
+        writer.write(`${JSON.stringify(uninstallRes, null, 2)}\n`);
+      } else if (uninstallRes.ok) {
+        writer.write(
+          [
+            `  ${s.green('[OK]')} GOD-X uninstall completed.`,
+            `    Removed   : ${uninstallRes.removed.length} item(s)`,
+            `    Preserved : ${uninstallRes.preservedUserData.length} user data item(s)`,
+            '',
+          ].join('\n')
+        );
+      } else {
+        writer.write(`  ${s.red('[FAIL]')} ${uninstallRes.error}\n`);
+      }
+      return uninstallRes.ok ? 0 : 1;
+    }
+
+    case 'repair': {
+      const repairRes = await runCliRepair({
+        projectRoot: ctx.projectRoot,
+        env,
+        apply: flags.apply,
+        approve: flags.approve,
+        rollbackJobId: flags.rollback,
+      });
+      if (flags.json) {
+        writer.write(`${JSON.stringify(repairRes, null, 2)}\n`);
+        return repairRes.ok ? 0 : 1;
+      }
+
+      writer.write(`\n  ${s.bold('GOD-X Repair Engine')} ${s.dim(`(mode: ${repairRes.mode})`)}\n`);
+      writer.write(`  Summary  : ${repairRes.summary}\n`);
+      if (repairRes.findings.length > 0) {
+        writer.write(`  Findings (${repairRes.findings.length}):\n`);
+        for (const f of repairRes.findings) {
+          writer.write(`    - [${f.severity.toUpperCase()}] ${f.title} — ${f.probableCause}\n`);
+        }
+      }
+      if (repairRes.actions.length > 0) {
+        writer.write(`  Proposed Actions (${repairRes.actions.length}):\n`);
+        for (const a of repairRes.actions) {
+          writer.write(
+            `    - (${a.risk}) ${a.type}: ${a.description}${a.requiresApproval ? ' [approval required]' : ''}\n`
+          );
+        }
+        if (!flags.apply) {
+          writer.write(
+            `\n  ${s.cyan('Next:')} Review proposed actions above, then run \`godx repair --apply --approve\` to execute safely with rollback.\n`
+          );
+        }
+      }
+      if (repairRes.jobId) {
+        writer.write(`  Job ID   : ${repairRes.jobId} (${repairRes.jobStatus || repairRes.mode})\n`);
+      }
+      writer.write('\n');
+      return repairRes.ok ? 0 : 1;
     }
 
     default:

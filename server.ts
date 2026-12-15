@@ -42,6 +42,8 @@ import { createVisionBenchRouter } from './src/server/visionBenchRoutes.ts';
 import { createGodxLlmRouter } from './src/server/godxLlmRoutes.ts';
 import { createEmergencyStopRouter } from './src/server/emergencyStopRoutes.ts';
 import { createDigitalCoreRouter } from './src/server/digitalCore/digitalCoreRoutes.ts';
+import { createInstallerRouter } from './src/server/installer/installerRoutes.ts';
+import { createServerIntelligenceRouters } from './src/server/repair/repairRoutes.ts';
 import { recordDigitalCoreAudit } from './src/server/digitalCore/auditLedger.ts';
 import { abortActiveMissionsForEmergencyStop } from './src/server/multiAgentOrchestrator.ts';
 import {
@@ -218,6 +220,16 @@ async function startServer() {
     createGodxLlmRouter({ requireVerifiedUser: requireVerifiedFirebaseUser })
   );
 
+  // Universal Server Installer, AI Repair & Self-Healing Automation APIs (authenticated & policy-enforced)
+  const { serverIntelligenceRouter, repairRouter, automationRouter } =
+    createServerIntelligenceRouters({
+      requireVerifiedUser: requireVerifiedFirebaseUser,
+    });
+  app.use('/api/server-intelligence', serverIntelligenceRouter);
+  app.use('/api/installer', createInstallerRouter({ requireVerifiedUser: requireVerifiedFirebaseUser }));
+  app.use('/api/repair', repairRouter);
+  app.use('/api/automation', automationRouter);
+
   // Read-only minimal non-sensitive health endpoint (zero secrets, emails, or KMS details)
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -241,6 +253,7 @@ async function startServer() {
         visionBench: true,
         kaggleLab: true,
         digitalCore: true,
+        serverIntelligence: true,
       },
     });
   });

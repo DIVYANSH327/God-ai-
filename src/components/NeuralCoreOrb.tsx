@@ -20,6 +20,7 @@ export const NeuralCoreOrb: React.FC<NeuralCoreOrbProps> = ({
   telemetry,
 }) => {
   const [isHovered, setIsHovered] = useState(false);
+  const [isActive, setIsActive] = useState(false);
   const gradientId = useId();
 
   const dims =
@@ -27,7 +28,7 @@ export const NeuralCoreOrb: React.FC<NeuralCoreOrbProps> = ({
 
   const primaryStroke = emergencyStop
     ? '#ef4444'
-    : isStreaming
+    : isStreaming || isActive
       ? '#60a5fa'
       : '#3b82f6';
   const accentStroke = emergencyStop ? '#991b1b' : '#dc2626';
@@ -43,63 +44,85 @@ export const NeuralCoreOrb: React.FC<NeuralCoreOrbProps> = ({
 
   const showPopover = isHovered && size !== 'sm';
   const statusSummary = `GOD-X Neural Core — ${modeLabel}, ${shieldLabel}, ${signalLabel}`;
+  const isEnergized = isHovered || isActive || isStreaming;
 
   return (
     <div
-      className={`group relative ${dims} flex items-center justify-center select-none shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-blue-400/70`}
+      className={`group relative ${dims} flex items-center justify-center select-none shrink-0 rounded-full outline-none cursor-pointer focus-visible:ring-2 focus-visible:ring-blue-400/70`}
       role={size === 'sm' ? undefined : 'status'}
       aria-label={size === 'sm' ? undefined : statusSummary}
       aria-hidden={size === 'sm' ? true : undefined}
       tabIndex={size === 'sm' ? undefined : 0}
       onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
+      onMouseLeave={() => {
+        setIsHovered(false);
+        setIsActive(false);
+      }}
       onFocus={() => setIsHovered(true)}
-      onBlur={() => setIsHovered(false)}
+      onBlur={() => {
+        setIsHovered(false);
+        setIsActive(false);
+      }}
+      onPointerDown={() => setIsActive(true)}
+      onPointerUp={() => setIsActive(false)}
+      onPointerCancel={() => setIsActive(false)}
     >
-      {/* Ambient outer bloom with smooth transition across state & hover */}
+      {/* Ambient outer bloom with butter-smooth GPU-composited pulse & hover/active transitions */}
       <div
-        className={`absolute inset-1 rounded-full blur-2xl transition-all duration-700 ease-out will-change-[transform,opacity] ${
+        className={`absolute inset-1 rounded-full blur-2xl transition-[background-color,transform,opacity] duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isActive || isStreaming ? 'neural-glow-pulse-active' : 'neural-glow-pulse'
+        } ${
           emergencyStop
-            ? isHovered
-              ? 'bg-red-600/40 opacity-100 scale-110'
-              : 'bg-red-600/25 opacity-90 scale-100'
-            : isStreaming
-              ? isHovered
-                ? 'bg-blue-400/40 opacity-100 scale-110'
-                : 'bg-blue-500/32 opacity-95 scale-105'
+            ? isActive
+              ? 'bg-red-500/50 scale-115 opacity-100'
               : isHovered
-                ? 'bg-blue-500/30 opacity-95 scale-108'
-                : 'bg-blue-600/20 opacity-75 scale-100'
+                ? 'bg-red-600/42 scale-110 opacity-100'
+                : 'bg-red-600/25 scale-100 opacity-90'
+            : isActive
+              ? 'bg-sky-400/48 scale-115 opacity-100'
+              : isStreaming
+                ? isHovered
+                  ? 'bg-blue-400/42 scale-110 opacity-100'
+                  : 'bg-blue-500/34 scale-105 opacity-95'
+                : isHovered
+                  ? 'bg-blue-400/36 scale-110 opacity-100'
+                  : 'bg-blue-600/20 scale-100 opacity-75'
         }`}
       />
 
-      {/* Secondary tight core halo for smoother luminance ramp */}
+      {/* Secondary tight core halo for layered luminance breathing */}
       <div
-        className={`absolute inset-5 rounded-full blur-lg transition-all duration-500 ease-out ${
+        className={`absolute inset-5 rounded-full blur-lg transition-[background-color,transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isEnergized ? 'neural-core-breathe' : ''
+        } ${
           emergencyStop
-            ? isHovered
-              ? 'bg-red-500/30 opacity-95'
-              : 'bg-red-500/15 opacity-75'
-            : isStreaming
-              ? 'bg-sky-400/30 opacity-95'
+            ? isActive
+              ? 'bg-red-400/42 scale-110 opacity-100'
               : isHovered
-                ? 'bg-blue-400/25 opacity-90'
-                : 'bg-blue-500/10 opacity-60'
+                ? 'bg-red-500/32 scale-105 opacity-95'
+                : 'bg-red-500/15 scale-100 opacity-75'
+            : isActive
+              ? 'bg-cyan-300/40 scale-110 opacity-100'
+              : isStreaming
+                ? 'bg-sky-400/32 scale-105 opacity-95'
+                : isHovered
+                  ? 'bg-blue-400/28 scale-105 opacity-95'
+                  : 'bg-blue-500/10 scale-100 opacity-60'
         }`}
       />
 
       <svg
         viewBox="0 0 200 200"
-        className={`w-full h-full relative z-10 overflow-visible transition-transform duration-500 ease-out ${
-          isHovered ? 'scale-[1.03]' : 'scale-100'
+        className={`w-full h-full relative z-10 overflow-visible transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isActive ? 'scale-[0.985]' : isHovered ? 'scale-[1.035]' : 'scale-100'
         }`}
       >
         <defs>
           <radialGradient id={gradientId} cx="50%" cy="50%" r="50%">
             <stop
               offset="0%"
-              stopColor={emergencyStop ? '#fca5a5' : isHovered ? '#bfdbfe' : '#93c5fd'}
-              stopOpacity={isHovered ? '1' : '0.95'}
+              stopColor={emergencyStop ? '#fca5a5' : isEnergized ? '#dbeafe' : '#93c5fd'}
+              stopOpacity={isEnergized ? '1' : '0.95'}
             />
             <stop
               offset="45%"

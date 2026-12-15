@@ -64,6 +64,57 @@
   transform-origin: center;
 }
 
+@keyframes neuralGlowPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.78;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+@keyframes neuralGlowPulseActive {
+  0%,
+  100% {
+    transform: scale(1.04);
+    opacity: 0.88;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 1;
+  }
+}
+
+@keyframes neuralCoreBreathe {
+  0%,
+  100% {
+    transform: scale(0.98);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.09);
+    opacity: 1;
+  }
+}
+
+.neural-glow-pulse {
+  animation: neuralGlowPulse 4.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: transform, opacity;
+}
+
+.neural-glow-pulse-active {
+  animation: neuralGlowPulseActive 2.2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: transform, opacity;
+}
+
+.neural-core-breathe {
+  animation: neuralCoreBreathe 3.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  will-change: transform, opacity;
+}
+
 @keyframes sentinelEcgSweep {
   0% {
     stroke-dashoffset: 680;
@@ -117,6 +168,9 @@
 @media (prefers-reduced-motion: reduce) {
   .neural-orbit-cw,
   .neural-orbit-ccw,
+  .neural-glow-pulse,
+  .neural-glow-pulse-active,
+  .neural-core-breathe,
   .sentinel-ecg-trace,
   .sentinel-beacon-ring,
   .sentinel-slot-active {

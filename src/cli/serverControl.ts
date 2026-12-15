@@ -5,17 +5,19 @@ import {
   DEFAULT_LOCAL_BIND_HOST,
   resolveBindConfig,
   resolveDefaultArtexDir,
-} from '../server/localRuntime';
-import { openDashboardInBrowser, type BrowserOpenResult } from './browser';
+} from '../server/localRuntime.ts';
+import { openDashboardInBrowser, type BrowserOpenResult } from './browser.ts';
 import {
   buildNpmCommand,
   checkRequiredDependencies,
+  evaluateRuntimeCompatibility,
   inspectEnvConfiguration,
   inspectImplementedModules,
   probeNpmVersion,
   readPackageMeta,
-} from './checks';
-import { redactSecrets } from './redact';
+  verifyHealthRouteDefined,
+} from './checks.ts';
+import { redactSecrets } from './redact.ts';
 import {
   clearServerState,
   detectPortOccupancy,
@@ -30,7 +32,7 @@ import {
   type HealthProbeResult,
   type PortOccupancyStatus,
   type ServerRuntimeState,
-} from './runtimeState';
+} from './runtimeState.ts';
 import {
   createStyler,
   detectTerminalCapabilities,
@@ -38,7 +40,7 @@ import {
   renderBanner,
   StepRunner,
   type OutputWriter,
-} from './ui';
+} from './ui.ts';
 
 export interface StartServerOptions {
   projectRoot: string;
@@ -46,8 +48,10 @@ export interface StartServerOptions {
   port?: number;
   noBrowser?: boolean;
   detach?: boolean;
+  foreground?: boolean;
   healthTimeoutMs?: number;
   serverEntry?: string;
+  execPath?: string;
   env?: NodeJS.ProcessEnv;
   writer?: OutputWriter;
   openBrowserFn?: typeof openDashboardInBrowser;
@@ -61,6 +65,8 @@ export interface StartServerResult {
   browser?: BrowserOpenResult;
   health?: HealthProbeResult;
   logFile?: string;
+  startupDurationMs?: number;
+  terminationReason?: string;
   error?: string;
 }
 
@@ -194,6 +200,8 @@ interface ChildLifecycleInfo {
 
 async function waitForServerHealth(
   url: string,
+  host: string,
+  port: number,
   childPid: number,
   getExitInfo: () => ChildLifecycleInfo,
   timeoutMs: number
@@ -238,9 +246,31 @@ async function waitForServerHealth(
       };
     }
 
+    // Invariant 2: verify the intended TCP port is actually listening before accepting HTTP health
+    const portListening = await isTcpPortOpen(host, port, 400);
+    if (!portListening) {
+      lastResult = {
+        healthy: false,
+        reachable: false,
+        statusCode: null,
+        latencyMs: 0,
+        error: `Port ${port} on ${host} is not listening yet (ECONNREFUSED)`,
+      };
+      await sleep(300);
+      continue;
+    }
+
+    // Invariants 3 & 4: /api/health responds HTTP 200 with ok===true and status==='ready'
     const probe = await probeGodxHealth(url, 1500);
     lastResult = probe;
-    if (probe.healthy) {
+    if (
+      probe.healthy &&
+      probe.statusCode === 200 &&
+      probe.payload?.ok === true &&
+      probe.payload?.status === 'ready' &&
+      !getExitInfo().exited &&
+      isProcessAlive(childPid)
+    ) {
       return probe;
     }
 
@@ -342,18 +372,35 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
   const runner = new StepRunner(9, writer, caps);
 
   try {
-    // Step 1: System Requirements
+    // Step 1: System Requirements, Working Directory & /api/health Route Verification
     await runner.runStep('System Requirements', () => {
-      const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] || '0', 10);
-      if (nodeMajor < 20) {
-        throw new Error(`Node.js v${process.versions.node} detected; Node.js >= 20 is required.`);
+      if (!fs.existsSync(options.projectRoot) || !fs.statSync(options.projectRoot).isDirectory()) {
+        throw new Error(`Invalid working directory: ${options.projectRoot}`);
       }
-      if (!fs.existsSync(path.join(options.projectRoot, 'server.ts'))) {
-        throw new Error(`GOD-X server entrypoint not found in ${options.projectRoot}`);
+      const compat = evaluateRuntimeCompatibility(options.projectRoot);
+      if (compat.nodeStatus === 'unsupported') {
+        throw new Error(compat.nodeMessage);
+      }
+      const requestedEntry = options.serverEntry ?? path.join(options.projectRoot, 'server.ts');
+      if (!fs.existsSync(requestedEntry)) {
+        throw new Error(`GOD-X server entrypoint not found: ${requestedEntry}`);
+      }
+      if (!options.serverEntry) {
+        const healthRoute = verifyHealthRouteDefined(options.projectRoot);
+        if (!healthRoute.exists) {
+          throw new Error(healthRoute.detail);
+        }
+      }
+      const execPathToUse = options.execPath ?? process.execPath;
+      if (path.isAbsolute(execPathToUse) && !fs.existsSync(execPathToUse)) {
+        throw new Error(`Node executable path does not exist: ${execPathToUse}`);
       }
       return {
-        value: true,
-        detail: `${process.platform}/${process.arch} · Node v${process.versions.node}`,
+        value: compat,
+        detail: `${process.platform}/${process.arch} · Node v${process.versions.node}${
+          compat.nodeStatus === 'warning-prerelease' ? ' (prerelease — Node 22 LTS recommended)' : ''
+        }`,
+        warn: compat.nodeStatus !== 'supported',
       };
     });
 
@@ -471,7 +518,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
     const childEnv = buildChildServerEnv(env, targetHost, targetPort);
     const serverEntry = options.serverEntry ?? path.join(options.projectRoot, 'server.ts');
     const spawnSpec = buildServerSpawnSpec({
-      execPath: process.execPath,
+      execPath: options.execPath ?? process.execPath,
       tsxLoaderUrl: deps.tsxLoaderUrl,
       tsxCliPath: deps.tsxCliPath,
       serverEntry,
@@ -482,23 +529,30 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
       signal: null,
     };
     const capturedLines: string[] = [];
-    const recordCapturedOutput = (text: string) => {
+    const streamDiagnosticsToTerminal = Boolean(options.foreground && !options.detach);
+    const recordCapturedOutput = (text: string, streamLabel?: 'stdout' | 'stderr') => {
       const redacted = redactSecrets(text);
       appendRuntimeLog(logFile, redacted);
       for (const line of redacted.split(/\r?\n/)) {
         const trimmed = line.trimEnd();
         if (trimmed) {
           capturedLines.push(trimmed);
-          if (capturedLines.length > 40) capturedLines.shift();
+          if (capturedLines.length > 60) capturedLines.shift();
+          if (streamDiagnosticsToTerminal) {
+            const prefix = streamLabel === 'stderr' ? s.yellow('[server:err]') : s.dim('[server]');
+            writer.write(`    ${prefix} ${trimmed}\n`);
+          }
         }
       }
     };
 
+    const launchTimestamp = Date.now();
     appendRuntimeLog(
       logFile,
       [
         `\n--- [${new Date().toISOString()}] GOD-X Server Launch ---`,
-        `[GOD-X CLI] Mode=${options.detach ? 'detached' : 'foreground'} Loader=${spawnSpec.mode} Node=${process.version} Platform=${process.platform}/${process.arch}`,
+        `[GOD-X CLI] Mode=${options.detach ? 'detached' : options.foreground ? 'foreground-diagnostic' : 'foreground'} Loader=${spawnSpec.mode} Node=${process.version} Platform=${process.platform}/${process.arch}`,
+        `[GOD-X CLI] Executable=${spawnSpec.command}`,
         `[GOD-X CLI] Bind=http://${targetHost}:${targetPort} Cwd=${options.projectRoot}`,
         `[GOD-X CLI] Entry=${serverEntry}`,
         '',
@@ -532,7 +586,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
           exitInfo.signal = signal;
           appendRuntimeLog(
             logFile,
-            `[GOD-X CLI] Server process exited (pid=${child.pid ?? 'unknown'}, code=${code}, signal=${signal})\n`
+            `[GOD-X CLI] Server process exited (pid=${child.pid ?? 'unknown'}, code=${code}, signal=${signal}, durationMs=${Date.now() - launchTimestamp})\n`
           );
         });
         if (!child.pid) {
@@ -554,39 +608,45 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
           windowsHide: true,
         });
         child.stdout?.on('data', (chunk: Buffer) => {
-          recordCapturedOutput(chunk.toString('utf8'));
+          recordCapturedOutput(chunk.toString('utf8'), 'stdout');
         });
         child.stderr?.on('data', (chunk: Buffer) => {
-          recordCapturedOutput(chunk.toString('utf8'));
+          recordCapturedOutput(chunk.toString('utf8'), 'stderr');
         });
         child.once('error', (err) => {
           exitInfo.spawnError = err.message;
-          recordCapturedOutput(`[GOD-X CLI] Spawn error: ${err.stack || err.message}\n`);
+          recordCapturedOutput(`[GOD-X CLI] Spawn error: ${err.stack || err.message}\n`, 'stderr');
         });
         child.once('exit', (code, signal) => {
           exitInfo.exited = true;
           exitInfo.code = code;
           exitInfo.signal = signal;
           recordCapturedOutput(
-            `[GOD-X CLI] Server process exited (pid=${child.pid ?? 'unknown'}, code=${code}, signal=${signal})\n`
+            `[GOD-X CLI] Server process exited (pid=${child.pid ?? 'unknown'}, code=${code}, signal=${signal}, durationMs=${Date.now() - launchTimestamp})\n`,
+            'stderr'
           );
         });
         if (!child.pid) {
           throw new Error('Failed to spawn GOD-X server process.');
         }
-        return { value: child, detail: `PID ${child.pid} on ${targetHost}:${targetPort}` };
+        return {
+          value: child,
+          detail: `PID ${child.pid} on ${targetHost}:${targetPort}${options.foreground ? ' (foreground diagnostic)' : ''}`,
+        };
       });
     }
 
     const childPid = childProcess.pid!;
 
-    // Step 8: Real HTTP Health Check (NEVER claim READY until this succeeds!)
+    // Step 8: Real HTTP Health Check (NEVER claim READY until all 4 invariants succeed!)
     const healthTimeoutMs = resolveHealthTimeoutMs(options.healthTimeoutMs, env);
     let healthResult: HealthProbeResult;
     try {
       healthResult = await runner.runStep('Health Check Passed', async () => {
         const probe = await waitForServerHealth(
           dashboardUrl,
+          displayHost,
+          targetPort,
           childPid,
           () => exitInfo,
           healthTimeoutMs
@@ -594,6 +654,10 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
         if (!probe.healthy) {
           throw new Error(probe.error || 'GOD-X server failed health verification.');
         }
+        appendRuntimeLog(
+          logFile,
+          `[GOD-X CLI] Health check verified: GET ${dashboardUrl}/api/health -> HTTP ${probe.statusCode} (status=${probe.payload?.status}, latency=${probe.latencyMs}ms, startupMs=${Date.now() - launchTimestamp})\n`
+        );
         return {
           value: probe,
           detail: `HTTP ${probe.statusCode} · ${probe.latencyMs}ms · v${probe.payload?.version || meta.version}`,
@@ -601,14 +665,20 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
       });
     } catch (err) {
       const failureMsg = err instanceof Error ? err.message : String(err);
+      const startupDurationMs = Date.now() - launchTimestamp;
+      const terminationReason = exitInfo.spawnError
+        ? `spawn-error: ${exitInfo.spawnError}`
+        : exitInfo.exited
+          ? `early-exit (code=${exitInfo.code}, signal=${exitInfo.signal})`
+          : `health-check-failed (${failureMsg})`;
       appendRuntimeLog(
         logFile,
-        `[GOD-X CLI] Startup health check failed (pid=${childPid}, code=${exitInfo.code}, signal=${exitInfo.signal}): ${failureMsg}\n`
+        `[GOD-X CLI] Startup health check failed (pid=${childPid}, url=${dashboardUrl}/api/health, durationMs=${startupDurationMs}, reason=${terminationReason})\n`
       );
       await terminateProcessSafely(childPid, 3000);
       clearServerState(runtimeDir);
-      const diskTail = readRedactedLogTail(logFile, 16).filter(Boolean);
-      const tail = diskTail.length > 0 ? diskTail : capturedLines.slice(-16);
+      const diskTail = readRedactedLogTail(logFile, 20).filter(Boolean);
+      const tail = diskTail.length > 0 ? diskTail : capturedLines.slice(-20);
       if (tail.length > 0) {
         writer.write(`\n  ${s.yellow('Recent Server Logs (redacted):')}\n`);
         for (const line of tail) {
@@ -619,7 +689,10 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
       writer.write(`\n  ${s.bold(s.red('GOD-X STARTUP FAILED — Server is not healthy.'))}\n\n`);
       return {
         exitCode: 1,
+        pid: childPid,
         logFile,
+        startupDurationMs,
+        terminationReason,
         error: failureMsg,
       };
     }

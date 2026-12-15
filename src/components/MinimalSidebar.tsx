@@ -13,6 +13,7 @@ import {
   Plus,
   ScanEye,
   Search,
+  ServerCog,
   Settings,
   Shield,
   Trash2,
@@ -204,7 +205,10 @@ export const MinimalSidebar: React.FC<MinimalSidebarProps> = ({
       <nav aria-label="Main navigation" className="px-3 pt-3 pb-2 space-y-0.5 shrink-0">
         {PRIMARY_NAV_ITEMS.map((item) => {
           const Icon = NAV_ICONS[item.id];
-          const isActive = activeSection !== 'my_llm' && activePrimaryNavId === item.id;
+          const isActive =
+            activeSection !== 'my_llm' &&
+            activeSection !== 'server_intelligence' &&
+            activePrimaryNavId === item.id;
           return (
             <button
               key={item.id}
@@ -259,6 +263,28 @@ export const MinimalSidebar: React.FC<MinimalSidebarProps> = ({
               }`}
             />
             {!isCompactRail && <span>MY LLM</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavClick('server_intelligence')}
+            title={isCompactRail ? 'Server Intelligence' : undefined}
+            aria-label="Server Intelligence"
+            aria-current={activeSection === 'server_intelligence' ? 'page' : undefined}
+            className={`mt-1 w-full flex items-center rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 ${
+              isCompactRail ? 'justify-center h-10 px-0' : 'gap-3 px-3 py-2.5'
+            } ${
+              activeSection === 'server_intelligence'
+                ? 'bg-cyan-400/12 text-white border border-cyan-400/35'
+                : 'text-slate-300 hover:text-white hover:bg-white/[0.05] border border-transparent'
+            }`}
+          >
+            <ServerCog
+              className={`w-[18px] h-[18px] shrink-0 ${
+                activeSection === 'server_intelligence' ? 'text-cyan-400' : 'text-cyan-400/80'
+              }`}
+            />
+            {!isCompactRail && <span>Server Intelligence</span>}
           </button>
         </div>
       </nav>

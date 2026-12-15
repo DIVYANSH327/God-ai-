@@ -1,4 +1,4 @@
-import type { DatasetDomainId, KnowledgeDocument, KnowledgeSearchHit } from './types';
+import type { DatasetDomainId, KnowledgeDocument, KnowledgeSearchHit } from './types.ts';
 
 /**
  * GOD-X Memory & Knowledge Retrieval Layer (Layer A).

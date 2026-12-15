@@ -11,11 +11,17 @@ import {
   buildBrowserOpenCommand,
   openDashboardInBrowser,
   validateSafeLocalBrowserUrl,
-} from './browser';
-import { buildNpmCommand, probeNpmVersion, resolveNpmCandidates } from './checks';
-import { executeCli, parseCliArgs } from './commands';
-import { redactSecrets } from './redact';
-import { resolveRuntimeDir } from './runtimeState';
+} from './browser.ts';
+import {
+  buildNpmCommand,
+  evaluateRuntimeCompatibility,
+  probeNpmVersion,
+  resolveNpmCandidates,
+  verifyHealthRouteDefined,
+} from './checks.ts';
+import { executeCli, parseCliArgs } from './commands.ts';
+import { redactSecrets } from './redact.ts';
+import { resolveRuntimeDir } from './runtimeState.ts';
 import {
   buildChildServerEnv,
   buildServerSpawnSpec,
@@ -24,8 +30,8 @@ import {
   resolveHealthTimeoutMs,
   startGodxServer,
   stopGodxServer,
-} from './serverControl';
-import { formatElapsed, renderProgressBar, StepRunner } from './ui';
+} from './serverControl.ts';
+import { formatElapsed, renderProgressBar, StepRunner } from './ui.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -729,3 +735,92 @@ test('godx start persists logs, reports exact socket error (not opaque fetch fai
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('godx start --foreground streams live diagnostics, rejects invalid cwd/execPath, and validates runtime compatibility', async () => {
+  // 1. CLI flag parsing supports --foreground and rejects combining --foreground + --detach
+  const fgParsed = parseCliArgs(['start', '--foreground', '--no-browser', '--port', '3123']);
+  assert.equal(fgParsed.error, undefined);
+  assert.equal(fgParsed.flags.foreground, true);
+  assert.equal(fgParsed.flags.detach, false);
+
+  const conflictParsed = parseCliArgs(['start', '--foreground', '--detach']);
+  assert.ok(conflictParsed.error?.includes('Cannot combine --foreground and --detach'));
+
+  // 2. Runtime compatibility warns on Node 27 Alpha & Python 3.15.3 and verifies /api/health route
+  const compatAlpha = evaluateRuntimeCompatibility(PROJECT_ROOT, {
+    nodeVersion: '27.0.0-alpha.0.3.0',
+    pythonVersion: 'Python 3.15.3',
+  });
+  assert.equal(compatAlpha.nodeStatus, 'warning-prerelease');
+  assert.ok(compatAlpha.nodeConstraintSources.length >= 3);
+  assert.equal(compatAlpha.pythonStatus, 'warning-untested');
+
+  const compatLegacy = evaluateRuntimeCompatibility(PROJECT_ROOT, {
+    nodeVersion: '20.11.0',
+    pythonVersion: 'Python 3.12.4',
+  });
+  assert.equal(compatLegacy.nodeStatus, 'warning-below-recommended');
+  assert.equal(compatLegacy.pythonStatus, 'supported');
+
+  const healthRoute = verifyHealthRouteDefined(PROJECT_ROOT);
+  assert.equal(healthRoute.exists, true);
+
+  // 3. Invalid working directory fails cleanly without spawning
+  const invalidCwdOut = createBufferWriter();
+  const invalidCwdRes = await startGodxServer({
+    projectRoot: path.join(os.tmpdir(), 'godx-nonexistent-cwd-xyz-99999'),
+    noBrowser: true,
+    writer: invalidCwdOut.writer,
+    env: { ...process.env, NO_COLOR: '1' },
+  });
+  assert.equal(invalidCwdRes.exitCode, 1);
+  assert.ok(invalidCwdRes.error?.includes('Invalid working directory'));
+
+  // 4. Missing executable path fails cleanly without reporting started
+  const badExecOut = createBufferWriter();
+  const badExecRes = await startGodxServer({
+    projectRoot: PROJECT_ROOT,
+    noBrowser: true,
+    execPath: path.join(os.tmpdir(), 'missing-node-executable-xyz'),
+    writer: badExecOut.writer,
+    env: { ...process.env, NO_COLOR: '1' },
+  });
+  assert.equal(badExecRes.exitCode, 1);
+  assert.ok(badExecRes.error?.includes('Node executable path does not exist'));
+
+  // 5. --foreground streams redacted crash output live to terminal immediately
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'godx-cli-fgdiag-'));
+  const crashEntry = path.join(tmpDir, 'fg-crash.ts');
+  fs.writeFileSync(
+    crashEntry,
+    [
+      'console.log("FG_LIVE_STDOUT_MARKER");',
+      'console.error("FG_LIVE_STDERR_MARKER token=ghp_SecretToken12345678901234567890");',
+      'process.exit(17);',
+    ].join('\n'),
+    'utf8'
+  );
+  const port = await getFreeLoopbackPort();
+  const fgOut = createBufferWriter();
+  try {
+    const fgRes = await startGodxServer({
+      projectRoot: PROJECT_ROOT,
+      host: '127.0.0.1',
+      port,
+      noBrowser: true,
+      foreground: true,
+      serverEntry: crashEntry,
+      healthTimeoutMs: 10000,
+      env: { ...process.env, GOD_RUNTIME_DIR: tmpDir, NO_COLOR: '1' },
+      writer: fgOut.writer,
+    });
+    assert.equal(fgRes.exitCode, 1);
+    assert.ok(fgRes.terminationReason?.includes('code=17'));
+    assert.ok(fgOut.getOutput().includes('[server] FG_LIVE_STDOUT_MARKER'));
+    assert.ok(fgOut.getOutput().includes('[server:err] FG_LIVE_STDERR_MARKER'));
+    assert.equal(fgOut.getOutput().includes('ghp_SecretToken12345678901234567890'), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

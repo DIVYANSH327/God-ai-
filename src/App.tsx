@@ -46,6 +46,7 @@ import { SecurityView } from './views/SecurityView';
 import { SettingsView } from './views/SettingsView';
 import { ToolsHubView } from './views/ToolsHubView';
 import { MyLlmView } from './views/MyLlmView';
+import { ServerIntelligenceView } from './views/ServerIntelligenceView';
 import { resolveNavBreadcrumb } from './shared/navigationConfig';
 
 const CommandCenterShell: React.FC = () => {
@@ -194,6 +195,7 @@ const CommandCenterShell: React.FC = () => {
           {activeSection === 'tools' && <ToolsHubView />}
           {activeSection === 'settings' && <SettingsView />}
           {activeSection === 'my_llm' && <MyLlmView />}
+          {activeSection === 'server_intelligence' && <ServerIntelligenceView />}
 
           {/* Preserved GOD-X Subsystems accessible from Tools Hub */}
           {activeSection === 'dashboard' && <DashboardView />}
