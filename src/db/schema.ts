@@ -526,3 +526,32 @@ export const digitalCoreAuditEvents = pgTable(
 
 
 
+
+
+// ============================================================================
+// VisionLearn Milestone 1 — tenant-scoped media source registry.
+// Ingestion is not started by registration; rights are recorded explicitly.
+// ============================================================================
+export const visionlearnMediaSources = pgTable(
+  'visionlearn_media_sources',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    title: text('title').notNull(),
+    sourceType: text('source_type').notNull(), // 'documentary' | 'educational_video' | 'movie' | 'youtube' | 'lecture' | 'document'
+    sourceUri: text('source_uri'),
+    publisher: text('publisher'),
+    licence: text('licence').notNull(),
+    ragAllowed: boolean('rag_allowed').default(false).notNull(),
+    trainingAllowed: boolean('training_allowed').default(false).notNull(),
+    status: text('status').default('registered').notNull(), // 'registered' | 'review_required' | 'revoked'
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('visionlearn_media_sources_user_created_idx').on(table.userId, table.createdAt),
+    index('visionlearn_media_sources_user_status_idx').on(table.userId, table.status),
+  ]
+);
