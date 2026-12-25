@@ -236,35 +236,13 @@ async function startServer() {
   app.use('/api/automation', automationRouter);
 
   // Read-only minimal non-sensitive health endpoint (zero secrets, emails, or KMS details)
+  // Public liveness endpoint intentionally reveals no runtime configuration or module inventory.
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      status: 'ready',
-      name: 'GOD-X',
-      version: GOD_CORE_VERSION,
-      uptimeSeconds: Math.floor(process.uptime()),
-      bindHost: BIND_HOST,
-      port: PORT,
-      geminiConfigured: geminiCloudProvider.isAvailable(),
-      modules: {
-        godCore: true,
-        godxLlm: true,
-        knowledgeRetrieval: true,
-        trainingLab: 'export-only',
-        evaluationLab: true,
-        cyberAgent: true,
-        sentinel: true,
-        quantumShield: true,
-        visionBench: true,
-        kaggleLab: true,
-        digitalCore: true,
-        serverIntelligence: true,
-      },
-    });
+    res.json({ ok: true, status: 'ready' });
   });
 
-  // Read-only non-sensitive runtime status endpoint
-  app.get('/api/system/info', (_req: Request, res: Response) => {
+  // Detailed runtime metadata is available only to authenticated operators.
+  app.get('/api/system/info', requireVerifiedFirebaseUser, (_req: Request, res: Response) => {
     res.json({
       name: 'AI GOD — GRI v0.5 & SENTINEL v0.8',
       version: GOD_CORE_VERSION,
