@@ -162,6 +162,13 @@ test('Step 2 Hardening: shared/unowned targets require admin on mutating install
       });
       assert.equal(nonAdminPlan.status, 403);
 
+      const nonAdminRepairPlan = await fetch(`${baseUrl}/api/repair/plan`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer regular-user', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetId: 'shared-lab-host', application: 'god-x' }),
+      });
+      assert.equal(nonAdminRepairPlan.status, 403);
+
       const nonAdminApprove = await fetch(`${baseUrl}/api/repair/approve`, {
         method: 'POST',
         headers: { Authorization: 'Bearer regular-user', 'Content-Type': 'application/json' },
@@ -213,12 +220,16 @@ test('Step 2 Hardening: shared/unowned targets require admin on mutating install
 
 test('Step 2 Hardening: operation-specific rate limits enforce 429 + Retry-After and fail-closed 503', async () => {
   const estopStore = createAllowAllEmergencyStopStore();
-  const denyLimiter = async () => ({
-    allowed: false,
-    remaining: 0,
-    retryAfterSec: 42,
-    limit: 10,
-  });
+  const consumedRateLimitPrincipals: Array<{ principalId: string; operation: string }> = [];
+  const denyLimiter = async (params: { principalId: string; operation: string }) => {
+    consumedRateLimitPrincipals.push({ principalId: params.principalId, operation: params.operation });
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSec: 42,
+      limit: 10,
+    };
+  };
   const failingLimiter = async () => {
     throw new Error('rate limit store offline');
   };
@@ -269,6 +280,10 @@ test('Step 2 Hardening: operation-specific rate limits enforce 429 + Retry-After
     assert.equal(hb.status, 429);
     assert.equal(hb.headers.get('retry-after'), '42');
     assert.equal(hb.headers.get('x-ratelimit-remaining'), '0');
+    assert.deepEqual(consumedRateLimitPrincipals[0], {
+      principalId: 'ip:127.0.0.1',
+      operation: 'digital_core_device_heartbeat_ip',
+    });
 
     // 2. Multi-agent mission execute returns 429
     const agentRes = await fetch(`${baseUrl}/api/agents/missions/execute`, {

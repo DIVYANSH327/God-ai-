@@ -149,6 +149,28 @@ describe('Centralized Server-Side Gemini Client', () => {
         ),
       /timed out/i
     );
+
+    let timeoutAttempts = 0;
+    let timeoutSignalAborted = false;
+    await assert.rejects(
+      () =>
+        withGeminiTimeoutAndRetry(
+          async (signal) => {
+            timeoutAttempts += 1;
+            await new Promise<void>((resolve) => {
+              signal.addEventListener('abort', () => {
+                timeoutSignalAborted = true;
+                resolve();
+              }, { once: true });
+            });
+            throw signal.reason ?? new Error('aborted');
+          },
+          { timeoutMs: 60, maxRetries: 3, operationName: 'no_duplicate_timeout_test' }
+        ),
+      /timed out/i
+    );
+    assert.equal(timeoutSignalAborted, true, 'timeout must abort the attempt signal');
+    assert.equal(timeoutAttempts, 1, 'uncertain timed-out generation must not be retried');
   });
 
   it('validates prompt bounds and calls Interactions API with store=false in askGemini()', async () => {

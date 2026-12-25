@@ -302,7 +302,6 @@ export interface QuantumShieldOptions {
   stateStore?: SecurityStateStore;
   kmsProvider?: KmsProvider;
   verifyKmsOnStartup?: boolean;
-  allowManagedSoftwareKek?: boolean;
 }
 
 export interface RevokeKeyVersionOptions {
@@ -348,8 +347,7 @@ export class QuantumShieldEngine {
     if (options?.kmsProvider) {
       if (
         this.nodeEnv === 'production' &&
-        !options.kmsProvider.isProductionSafe &&
-        !options.allowManagedSoftwareKek
+        !options.kmsProvider.isProductionSafe
       ) {
         throw new Error(
           'Production requires a Google Cloud KMS provider. Refusing non-production KMS adapter.'

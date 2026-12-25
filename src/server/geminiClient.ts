@@ -316,7 +316,12 @@ export async function withGeminiTimeoutAndRetry<T>(
         throw err;
       }
 
-      const canRetry = attempt < maxRetries && (timedOut || isRetryableGeminiError(err));
+      // A timeout is an uncertain upstream outcome: the SDK may still be processing
+      // or billing the request even after the local wait has expired. Do not launch
+      // a duplicate paid generation request unless the SDK call itself failed with
+      // a known transient response. The task still receives attemptSignal and must
+      // forward it to the SDK's abortSignal option where supported.
+      const canRetry = attempt < maxRetries && !timedOut && isRetryableGeminiError(err);
       if (!canRetry) {
         throw err;
       }
