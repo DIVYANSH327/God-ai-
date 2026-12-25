@@ -388,7 +388,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     return params.get('autostart') === '1';
   });
 
-  const [activeSection, setActiveSection] = useState<NavSection>('chat');
+  const [activeSection, setActiveSection] = useState<NavSection>('studio');
   const [systemInfo, setSystemInfo] = useState<SystemServerInfo | null>(null);
 
   // Preview state (used only when isPreviewMode && !firebaseUser)
@@ -862,7 +862,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   const enterPreviewMode = useCallback(() => {
     setAuthError(null);
     setIsPreviewMode(true);
-    setActiveSection('chat');
+    setActiveSection('studio');
   }, []);
 
   const exitPreviewMode = useCallback(() => {

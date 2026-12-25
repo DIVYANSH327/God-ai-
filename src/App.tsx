@@ -35,6 +35,8 @@ import { WebTechIntelView } from './views/WebTechIntelView';
 import { ServerIntelView } from './views/ServerIntelView';
 import { SecurityResearchView } from './views/SecurityResearchView';
 import { ContinuousResearchView } from './views/ContinuousResearchView';
+import { CommandSearch } from './components/CommandSearch';
+import { Studio } from './views/Studio';
 import { ChatView } from './views/ChatView';
 import { AgentsView } from './views/AgentsView';
 import {
@@ -95,7 +97,7 @@ const CommandCenterShell: React.FC = () => {
   const isFullHeightChat = activeSection === 'chat';
 
   return (
-    <div className="min-h-screen bg-[#06090f] text-slate-100 flex">
+    <div className="gx-shell min-h-screen bg-[#06090f] text-slate-100 flex">
       {/* Minimal Collapsible Sidebar */}
       <MinimalSidebar
         activePrimaryNavId={breadcrumb.activePrimaryNavId}
@@ -151,6 +153,9 @@ const CommandCenterShell: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <CommandSearch/>
+            {firebaseUser && !profile.emergencyStop && <button className="gx-stop" onClick={()=>void toggleEmergencyStop(true)}><OctagonAlert size={16}/> Emergency stop</button>}
+            {!firebaseUser && <span className="gx-preview">Preview</span>}
             {profile.emergencyStop && (
               <button
                 type="button"
@@ -186,6 +191,7 @@ const CommandCenterShell: React.FC = () => {
               : 'flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8'
           }
         >
+          {activeSection === 'studio' && <Studio key={firebaseUser?.uid ?? 'preview'}/>}
           {activeSection === 'chat' && <ChatView />}
           {activeSection === 'voice' && <VoicePresenceView />}
           {activeSection === 'visionbench' && <VisionBenchView />}

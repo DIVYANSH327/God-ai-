@@ -129,12 +129,13 @@ export const MinimalSidebar: React.FC<MinimalSidebarProps> = ({
   };
 
   const handleNewChat = () => {
+    onSelectSection('chat');
     onNewConversation();
     onCloseMobile();
   };
 
   const renderSidebarBody = (isCompactRail: boolean, isMobileDrawer: boolean) => (
-    <div className="flex flex-col h-full bg-[#090d14] text-slate-100 select-none">
+    <div className="flex flex-col h-full bg-[#090d14] text-slate-100 select-none overflow-y-auto">
       {/* Brand Header */}
       <div
         className={`h-14 px-4 flex items-center border-b border-white/[0.06] shrink-0 ${
@@ -143,7 +144,7 @@ export const MinimalSidebar: React.FC<MinimalSidebarProps> = ({
       >
         <button
           type="button"
-          onClick={() => handleNavClick('chat')}
+          onClick={() => handleNavClick('studio')}
           aria-label="GOD-X Home"
           className="flex items-center gap-2.5 min-w-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 rounded-lg py-1"
         >
@@ -203,10 +204,13 @@ export const MinimalSidebar: React.FC<MinimalSidebarProps> = ({
 
       {/* Primary Navigation (Exact 8 Minimal Destinations) */}
       <nav aria-label="Main navigation" className="px-3 pt-3 pb-2 space-y-0.5 shrink-0">
+        <button className="gx-home" aria-label="Studio" aria-current={activeSection==='studio'?'page':undefined} onClick={()=>handleNavClick('studio')}>
+          <LayoutGrid size={17}/>{!isCompactRail && 'Studio'}
+        </button>
         {PRIMARY_NAV_ITEMS.map((item) => {
           const Icon = NAV_ICONS[item.id];
           const isActive =
-            activeSection !== 'my_llm' &&
+            activeSection !== 'studio' && activeSection !== 'my_llm' &&
             activeSection !== 'server_intelligence' &&
             activePrimaryNavId === item.id;
           return (
@@ -462,7 +466,7 @@ export const MinimalSidebar: React.FC<MinimalSidebarProps> = ({
       <aside
         aria-label="GOD-X Sidebar"
         className={`hidden lg:flex shrink-0 flex-col border-r border-white/[0.07] sticky top-0 h-screen transition-[width] duration-200 ease-out ${
-          collapsed ? 'w-[72px]' : 'w-[264px]'
+          collapsed ? 'w-[72px]' : 'w-[232px]'
         }`}
       >
         {renderSidebarBody(collapsed, false)}

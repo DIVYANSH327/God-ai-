@@ -231,8 +231,8 @@ export const MyLlmView: React.FC = () => {
             </h1>
           </div>
           <span className="text-xs font-mono text-slate-400 tabular-nums">
-            v0.2 In Preparation · {auditedUniqueCount}/{datasetAudit.targetRecordCount} Audited ·{' '}
-            {datasetAudit.humanReviewedCount} Human Reviewed · 0 GPU Runs
+            v0.2 In Preparation · {auditedUniqueCount}/{datasetAudit.targetRecordCount} checked · {datasetAudit.pendingReviewCount} pending ·{' '}
+            {datasetAudit.humanReviewedCount} human reviewed
           </span>
         </div>
         <p className="text-sm text-slate-400 max-w-3xl">

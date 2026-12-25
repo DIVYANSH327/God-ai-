@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useGodWorkspace } from '../context/GodWorkspaceContext';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
+import { Orbit } from '../components/Orbit';
 import { GODParticleOrb } from '../components/GODParticleOrb';
 import { UnifiedComposer, type UnifiedComposerHandle } from '../components/UnifiedComposer';
 import {
@@ -392,7 +393,7 @@ export const ChatView: React.FC = () => {
   const showEmptyWelcome = messages.length === 0 && !isStreamingChat;
 
   return (
-    <div className="flex flex-col h-[calc(100dvh-3.5rem)] w-full relative overflow-hidden">
+    <div className="flex flex-col h-[calc(100dvh-62px)] w-full relative overflow-hidden">
       {/* Subtle atmospheric top radiance (restrained, minimal) */}
       <div
         aria-hidden="true"
@@ -430,45 +431,11 @@ export const ChatView: React.FC = () => {
           <div className="min-h-full max-w-3xl mx-auto flex flex-col items-center justify-center py-6 sm:py-12 space-y-6 sm:space-y-8">
             {/* Minimal GOD-X Identity Anchor */}
             <div className="flex flex-col items-center text-center space-y-4">
-              <div className="w-14 h-14 rounded-2xl bg-[#0e141f] border border-white/[0.1] flex items-center justify-center shadow-[0_0_40px_rgba(34,211,238,0.12)]">
-                <svg viewBox="0 0 28 28" fill="none" aria-hidden="true" className="w-7 h-7">
-                  <path
-                    d="M14 2.5L24 8.25V19.75L14 25.5L4 19.75V8.25L14 2.5Z"
-                    stroke="url(#godx-chat-hex)"
-                    strokeWidth="2"
-                    strokeLinejoin="round"
-                  />
-                  <path
-                    d="M14 8.5L18.8 11.25V16.75L14 19.5L9.2 16.75V11.25L14 8.5Z"
-                    stroke="#22D3EE"
-                    strokeOpacity="0.65"
-                    strokeWidth="1.2"
-                    strokeLinejoin="round"
-                  />
-                  <defs>
-                    <linearGradient
-                      id="godx-chat-hex"
-                      x1="4"
-                      y1="3"
-                      x2="24"
-                      y2="25"
-                      gradientUnits="userSpaceOnUse"
-                    >
-                      <stop stopColor="#22D3EE" />
-                      <stop offset="1" stopColor="#818CF8" />
-                    </linearGradient>
-                  </defs>
-                </svg>
-              </div>
-
+              <div className="gx-chat-mark"><Orbit/></div>
               <div className="space-y-2">
-                <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white">
-                  How can GOD-X help?
-                </h1>
-                <p className="text-sm text-slate-400 max-w-md mx-auto leading-relaxed">
-                  Type a question, capture a photo, upload an image, or speak directly — all inside
-                  one conversation.
-                </p>
+                <h1 className="text-3xl sm:text-4xl font-medium tracking-tight">What are we working on?</h1>
+                <p className="text-sm text-slate-400">Use Gemini for conversations with images or voice.</p>
+                <button className="text-sm text-cyan-300 cursor-pointer" onClick={()=>setActiveSection('studio')}>Open local models in Studio ↗</button>
               </div>
 
               {/* Direct Inline Multimodal Actions (stay right inside Chat) */}

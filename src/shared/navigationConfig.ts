@@ -199,6 +199,7 @@ export const TOOL_HUB_MODULES: ReadonlyArray<ToolHubModule> = [
 const PRIMARY_NAV_SET = new Set<string>(PRIMARY_NAV_ITEMS.map((i) => i.id));
 
 export function resolveNavBreadcrumb(activeSection: NavSection): NavBreadcrumbState {
+  if (activeSection === 'studio') return {activePrimaryNavId:'chat', parentLabel:null, parentSection:null,currentLabel:'Studio'};
   if (PRIMARY_NAV_SET.has(activeSection)) {
     const primary = PRIMARY_NAV_ITEMS.find((i) => i.id === activeSection)!;
     return {

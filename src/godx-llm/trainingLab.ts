@@ -209,7 +209,7 @@ export function validateTrainingConfig(config: TrainingConfig): TrainingConfigVa
     );
   } else if (config.datasetVersion === '0.2.0-draft') {
     warnings.push(
-      '0.2.0-draft is an in-preparation expansion (not yet at the 1,000-record verified target). Suitable for manual Qwen2.5-3B Colab readiness testing; expand to >= 1,000 audited records before promoting v0.2.'
+      '0.2.0-draft requires human review and held-out evaluation before promotion. Check current dataset counts below.'
     );
   }
 
@@ -260,9 +260,9 @@ export function evaluateTrainingReadiness(
             : 'warning'
           : 'fail',
       detail: auditReport.qualityChecksPassed
-        ? `ChatML messages + instruction/input/output JSONL ready (${auditReport.approvedCount}/${auditReport.targetRecordCount} audited; 0 leaks, 0 secrets). ${
+        ? `ChatML messages + instruction/input/output JSONL ready (${auditReport.approvedCount} approved, ${auditReport.pendingReviewCount} pending review). ${
             auditReport.targetAchieved
-              ? '1,000-record v0.2 target verified.'
+              ? 'Dataset size and automated quality target reached.'
               : 'Smoke-test ready, but 1,000-record v0.2 target not yet achieved.'
           }`
         : `Dataset audit failed (${auditReport.rejectedCount} rejected, ${auditReport.duplicateCount} duplicates, ${auditReport.heldOutLeakageCount} held-out leaks).`,

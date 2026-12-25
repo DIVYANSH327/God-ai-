@@ -1,3 +1,4 @@
+import { studioRouter } from './src/server/modelStudio.ts';
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'node:path';
@@ -226,6 +227,7 @@ async function startServer() {
   );
 
   app.use(express.json({ limit: '512kb' }));
+  app.use('/api/studio', studioRouter(requireVerifiedFirebaseUser, consumeServerRateLimit));
 
   app.use(
     '/api/system/emergency-stop',

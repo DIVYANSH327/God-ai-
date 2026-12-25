@@ -1,4 +1,5 @@
 export type NavSection =
+  | 'studio'
   | 'dashboard'
   | 'visionbench'
   | 'quantum_shield'
