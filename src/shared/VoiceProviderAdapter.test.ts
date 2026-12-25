@@ -106,6 +106,10 @@ test('GeminiNeuralVoiceAdapter handles status, converse, neural speech, auth den
       throw new DOMException('Aborted', 'AbortError');
     }
     if (url === '/api/voice/status') {
+      const auth = (init?.headers as Record<string, string>)?.Authorization;
+      if (auth !== 'Bearer status-test-token') {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+      }
       return new Response(
         JSON.stringify({
           geminiConfigured: true,
@@ -147,7 +151,7 @@ test('GeminiNeuralVoiceAdapter handles status, converse, neural speech, auth den
 
   const adapter = new GeminiNeuralVoiceAdapter(mockFetch);
 
-  const status = await adapter.getStatus();
+  const status = await adapter.getStatus(undefined, 'status-test-token');
   assert.equal(status.configured, true);
   assert.equal(status.ttsModel, 'gemini-3.8-flash-lite-tts');
   assert.equal(status.supportsFullDuplexStream, false);
