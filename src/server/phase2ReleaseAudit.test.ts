@@ -611,6 +611,35 @@ test('Phase 2 [6]: PostgreSQL TLS config enforces fail-closed rules in productio
   assert.equal(unixOk.ssl, false);
   assert.equal(unixOk.unixSocketTransport, true);
 
+  // Managed Cloud Run recognizes /app/cloudsql/ proxy Unix socket without requiring extra flag
+  const managedProxyOk = resolvePostgresTlsConfig({
+    NODE_ENV: 'production',
+    K_SERVICE: 'copnative',
+    SQL_HOST: '/app/cloudsql/my-proj:asia-southeast1:my-inst',
+  });
+  assert.equal(managedProxyOk.mode, 'disable');
+  assert.equal(managedProxyOk.ssl, false);
+  assert.equal(managedProxyOk.unixSocketTransport, true);
+
+  // TCP hosts STILL fail closed even inside managed Cloud Run
+  const managedTcpDefault = resolvePostgresTlsConfig({
+    NODE_ENV: 'production',
+    K_SERVICE: 'copnative',
+    SQL_HOST: '10.0.0.12',
+  });
+  assert.equal(managedTcpDefault.mode, 'verify-full');
+  assert.notEqual(managedTcpDefault.ssl, false);
+  assert.throws(
+    () =>
+      resolvePostgresTlsConfig({
+        NODE_ENV: 'production',
+        K_SERVICE: 'copnative',
+        SQL_HOST: '10.0.0.12',
+        SQL_SSL_MODE: 'disable',
+      }),
+    /SQL_SSL_MODE=disable is forbidden over TCP/i
+  );
+
   // Production rejects SQL_SSL_REJECT_UNAUTHORIZED=false
   assert.throws(
     () =>

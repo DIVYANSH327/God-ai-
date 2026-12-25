@@ -1,6 +1,13 @@
 import express, { type Response, type Router } from 'express';
-import type { AuthMiddleware, AuthenticatedRequest } from '../authMiddleware.ts';
+import {
+  createOperationRateLimiter,
+  type AuthMiddleware,
+  type AuthenticatedRequest,
+  type OperationRateLimitConsumer,
+} from '../authMiddleware.ts';
 import { createEmergencyStopGuard } from '../../db/securityPolicyRepository.ts';
+import { getQuantumShield } from '../quantumShieldCrypto.ts';
+import { redactSensitiveTokens } from '../geminiClient.ts';
 import type {
   AutomationMode,
   ConnectionType,
@@ -20,11 +27,20 @@ export interface ServerIntelligenceRoutersOptions {
   requireVerifiedUser: AuthMiddleware;
   targetRegistry?: ServerTargetRegistry;
   remediationExecutor?: RemediationExecutor;
+  consumeRateLimit?: OperationRateLimitConsumer;
 }
+
+const defaultRepairRateLimitConsumer: OperationRateLimitConsumer = (params) =>
+  getQuantumShield().getStateStore().rateLimits.consume(params);
 
 function cleanStr(val: unknown, fallback = '', max = 160): string {
   if (typeof val !== 'string') return fallback;
   return val.trim().slice(0, max);
+}
+
+function sanitizeRepairError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback;
+  return redactSensitiveTokens(raw).slice(0, 280) || fallback;
 }
 
 /**
@@ -40,15 +56,35 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
 } {
   const targetRegistry = options.targetRegistry ?? defaultServerTargetRegistry;
   const executor = options.remediationExecutor ?? defaultRemediationExecutor;
+  const consumeRateLimit = options.consumeRateLimit ?? defaultRepairRateLimitConsumer;
   const enforceEmergencyStop = createEmergencyStopGuard({
     actionLabel: 'Server Intelligence & AI Repair operations',
   });
 
-  const isAllowedTarget = (targetId: string, uid?: string): boolean => {
+  const repairDiagnoseRateLimit = createOperationRateLimiter({
+    operation: 'repair_diagnose',
+    maxRequests: 15,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const repairMutateRateLimit = createOperationRateLimiter({
+    operation: 'repair_execute',
+    maxRequests: 10,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+
+  const isAllowedTarget = (
+    targetId: string,
+    user?: AuthenticatedRequest['authUser'],
+    requireAdminForShared = false
+  ): boolean => {
     const target = targetRegistry.getTarget(targetId);
     if (!target) return true; // let downstream return 404
-    if (!target.ownerUid) return true;
-    return Boolean(uid && target.ownerUid === uid);
+    if (!target.ownerUid) {
+      return requireAdminForShared ? Boolean(user?.isAdmin) : true;
+    }
+    return Boolean(user?.uid && target.ownerUid === user.uid);
   };
 
   // 1. /api/server-intelligence
@@ -93,7 +129,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
         });
         res.status(201).json({ target });
       } catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+        res.status(400).json({ error: sanitizeRepairError(err, 'Unable to register target.') });
       }
     }
   );
@@ -108,7 +144,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
         res.status(404).json({ error: `Target "${targetId}" not found.` });
         return;
       }
-      if (target.ownerUid && req.authUser?.uid && target.ownerUid !== req.authUser.uid) {
+      if (target.ownerUid && target.ownerUid !== req.authUser?.uid) {
         res.status(403).json({ error: 'Target belongs to another operator.' });
         return;
       }
@@ -130,7 +166,8 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
           policy,
         });
       } catch (err) {
-        res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+        console.error('[GOD-X ServerIntel] Target status error:', err);
+        res.status(502).json({ error: 'Unable to retrieve target status.' });
       }
     }
   );
@@ -139,81 +176,95 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
   const repairRouter = express.Router();
   repairRouter.use(options.requireVerifiedUser);
 
-  repairRouter.post('/diagnose', async (req: AuthenticatedRequest, res: Response) => {
-    const targetId = cleanStr(req.body?.targetId, 'local-godx-host', 64);
-    const application = cleanStr(req.body?.application, 'god-x', 64);
-    if (!isAllowedTarget(targetId, req.authUser?.uid)) {
-      res.status(403).json({ error: 'Target belongs to another operator.' });
-      return;
+  repairRouter.post(
+    '/diagnose',
+    repairDiagnoseRateLimit,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const targetId = cleanStr(req.body?.targetId, 'local-godx-host', 64);
+      const application = cleanStr(req.body?.application, 'god-x', 64);
+      if (!isAllowedTarget(targetId, req.authUser, false)) {
+        res.status(403).json({ error: 'Target belongs to another operator.' });
+        return;
+      }
+      const enableAiEnrichment = req.body?.enableAiEnrichment !== false;
+      const actor = req.authUser?.email || req.authUser?.uid || 'operator';
+      try {
+        const result = await executor.diagnoseTarget({
+          targetId,
+          application,
+          actor,
+          enableAiEnrichment,
+        });
+        res.json(result);
+      } catch (err) {
+        const msg = sanitizeRepairError(err, 'Diagnostic inspection failed.');
+        const status = msg.includes('Unknown targetId') ? 404 : msg.includes('not authorized') ? 403 : 400;
+        res.status(status).json({ error: msg });
+      }
     }
-    const enableAiEnrichment = req.body?.enableAiEnrichment !== false;
-    const actor = req.authUser?.email || req.authUser?.uid || 'operator';
-    try {
-      const result = await executor.diagnoseTarget({
-        targetId,
-        application,
-        actor,
-        enableAiEnrichment,
-      });
-      res.json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = msg.includes('Unknown targetId') ? 404 : msg.includes('not authorized') ? 403 : 400;
-      res.status(status).json({ error: msg });
-    }
-  });
+  );
 
-  repairRouter.post('/plan', async (req: AuthenticatedRequest, res: Response) => {
-    const targetId = cleanStr(req.body?.targetId, 'local-godx-host', 64);
-    const application = cleanStr(req.body?.application, 'god-x', 64);
-    if (!isAllowedTarget(targetId, req.authUser?.uid)) {
-      res.status(403).json({ error: 'Target belongs to another operator.' });
-      return;
+  repairRouter.post(
+    '/plan',
+    repairDiagnoseRateLimit,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const targetId = cleanStr(req.body?.targetId, 'local-godx-host', 64);
+      const application = cleanStr(req.body?.application, 'god-x', 64);
+      if (!isAllowedTarget(targetId, req.authUser, false)) {
+        res.status(403).json({ error: 'Target belongs to another operator.' });
+        return;
+      }
+      const actor = req.authUser?.email || req.authUser?.uid || 'operator';
+      try {
+        const { plan, report } = await executor.diagnoseTarget({
+          targetId,
+          application,
+          actor,
+          enableAiEnrichment: req.body?.enableAiEnrichment !== false,
+        });
+        res.json({ plan, findings: plan.findings, report });
+      } catch (err) {
+        const msg = sanitizeRepairError(err, 'Repair planning failed.');
+        const status = msg.includes('Unknown targetId') ? 404 : msg.includes('not authorized') ? 403 : 400;
+        res.status(status).json({ error: msg });
+      }
     }
-    const actor = req.authUser?.email || req.authUser?.uid || 'operator';
-    try {
-      const { plan, report } = await executor.diagnoseTarget({
-        targetId,
-        application,
-        actor,
-        enableAiEnrichment: req.body?.enableAiEnrichment !== false,
-      });
-      res.json({ plan, findings: plan.findings, report });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = msg.includes('Unknown targetId') ? 404 : msg.includes('not authorized') ? 403 : 400;
-      res.status(status).json({ error: msg });
-    }
-  });
+  );
 
-  repairRouter.post('/approve', enforceEmergencyStop, (req: AuthenticatedRequest, res: Response) => {
-    const planId = cleanStr(req.body?.planId, '', 80);
-    if (!planId) {
-      res.status(400).json({ error: 'planId is required.' });
-      return;
+  repairRouter.post(
+    '/approve',
+    enforceEmergencyStop,
+    repairMutateRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
+      const planId = cleanStr(req.body?.planId, '', 80);
+      if (!planId) {
+        res.status(400).json({ error: 'planId is required.' });
+        return;
+      }
+      const existingPlan = executor.getPlan(planId);
+      if (existingPlan && !isAllowedTarget(existingPlan.targetId, req.authUser, true)) {
+        res.status(403).json({ error: 'Repair plan approval requires owner or administrator authorization.' });
+        return;
+      }
+      const actionIds = Array.isArray(req.body?.actionIds)
+        ? req.body.actionIds.filter((id: unknown): id is string => typeof id === 'string')
+        : undefined;
+      const actor = req.authUser?.email || req.authUser?.uid || 'operator';
+      try {
+        const plan = executor.approvePlan({ planId, actor, actionIds });
+        res.json({ plan });
+      } catch (err) {
+        const msg = sanitizeRepairError(err, 'Unable to approve repair plan.');
+        const status = msg.includes('not found') ? 404 : msg.includes('not authorized') ? 403 : 400;
+        res.status(status).json({ error: msg });
+      }
     }
-    const existingPlan = executor.getPlan(planId);
-    if (existingPlan && !isAllowedTarget(existingPlan.targetId, req.authUser?.uid)) {
-      res.status(403).json({ error: 'Repair plan belongs to another operator.' });
-      return;
-    }
-    const actionIds = Array.isArray(req.body?.actionIds)
-      ? req.body.actionIds.filter((id: unknown): id is string => typeof id === 'string')
-      : undefined;
-    const actor = req.authUser?.email || req.authUser?.uid || 'operator';
-    try {
-      const plan = executor.approvePlan({ planId, actor, actionIds });
-      res.json({ plan });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const status = msg.includes('not found') ? 404 : msg.includes('not authorized') ? 403 : 400;
-      res.status(status).json({ error: msg });
-    }
-  });
+  );
 
   repairRouter.post(
     '/execute',
     enforceEmergencyStop,
+    repairMutateRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const planId = cleanStr(req.body?.planId, '', 80);
       if (!planId) {
@@ -221,8 +272,8 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
         return;
       }
       const existingPlan = executor.getPlan(planId);
-      if (existingPlan && !isAllowedTarget(existingPlan.targetId, req.authUser?.uid)) {
-        res.status(403).json({ error: 'Repair plan belongs to another operator.' });
+      if (existingPlan && !isAllowedTarget(existingPlan.targetId, req.authUser, true)) {
+        res.status(403).json({ error: 'Repair plan execution requires owner or administrator authorization.' });
         return;
       }
       const actor = req.authUser?.email || req.authUser?.uid || 'operator';
@@ -234,7 +285,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
         });
         res.status(job.status === 'failed' ? 422 : 200).json({ job });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeRepairError(err, 'Repair execution failed.');
         const status = msg.includes('not found')
           ? 404
           : msg.includes('already executing')
@@ -247,25 +298,30 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
     }
   );
 
-  repairRouter.post('/rollback', enforceEmergencyStop, (req: AuthenticatedRequest, res: Response) => {
-    const jobId = cleanStr(req.body?.jobId, '', 80);
-    if (!jobId) {
-      res.status(400).json({ error: 'jobId is required.' });
-      return;
+  repairRouter.post(
+    '/rollback',
+    enforceEmergencyStop,
+    repairMutateRateLimit,
+    (req: AuthenticatedRequest, res: Response) => {
+      const jobId = cleanStr(req.body?.jobId, '', 80);
+      if (!jobId) {
+        res.status(400).json({ error: 'jobId is required.' });
+        return;
+      }
+      const existingJob = executor.getJob(jobId);
+      if (existingJob && !isAllowedTarget(existingJob.targetId, req.authUser, true)) {
+        res.status(403).json({ error: 'Repair job rollback requires owner or administrator authorization.' });
+        return;
+      }
+      const actor = req.authUser?.email || req.authUser?.uid || 'operator';
+      const result = executor.rollbackJob({ jobId, actor });
+      if (!result.ok) {
+        res.status(404).json({ error: redactSensitiveTokens(result.error || 'Rollback failed.').slice(0, 240) });
+        return;
+      }
+      res.json(result);
     }
-    const existingJob = executor.getJob(jobId);
-    if (existingJob && !isAllowedTarget(existingJob.targetId, req.authUser?.uid)) {
-      res.status(403).json({ error: 'Repair job belongs to another operator.' });
-      return;
-    }
-    const actor = req.authUser?.email || req.authUser?.uid || 'operator';
-    const result = executor.rollbackJob({ jobId, actor });
-    if (!result.ok) {
-      res.status(404).json({ error: result.error || 'Rollback failed.' });
-      return;
-    }
-    res.json(result);
-  });
+  );
 
   repairRouter.get('/jobs/:id', (req: AuthenticatedRequest, res: Response) => {
     const jobId = cleanStr(req.params.id, '', 80);
@@ -274,7 +330,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
       res.status(404).json({ error: `Repair job "${jobId}" not found.` });
       return;
     }
-    if (!isAllowedTarget(job.targetId, req.authUser?.uid)) {
+    if (!isAllowedTarget(job.targetId, req.authUser, false)) {
       res.status(403).json({ error: 'Repair job belongs to another operator.' });
       return;
     }
@@ -283,7 +339,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
 
   repairRouter.get('/jobs', (req: AuthenticatedRequest, res: Response) => {
     const targetId = typeof req.query.targetId === 'string' ? req.query.targetId.trim() : undefined;
-    if (targetId && !isAllowedTarget(targetId, req.authUser?.uid)) {
+    if (targetId && !isAllowedTarget(targetId, req.authUser, false)) {
       res.status(403).json({ error: 'Target belongs to another operator.' });
       return;
     }
@@ -296,7 +352,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
 
   repairRouter.get('/audit', (req: AuthenticatedRequest, res: Response) => {
     const targetId = typeof req.query.targetId === 'string' ? req.query.targetId.trim() : undefined;
-    if (targetId && !isAllowedTarget(targetId, req.authUser?.uid)) {
+    if (targetId && !isAllowedTarget(targetId, req.authUser, false)) {
       res.status(403).json({ error: 'Target belongs to another operator.' });
       return;
     }
@@ -323,6 +379,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
   automationRouter.put(
     '/policies',
     enforceEmergencyStop,
+    repairMutateRateLimit,
     (req: AuthenticatedRequest, res: Response) => {
       const targetId = cleanStr(req.body?.targetId, 'local-godx-host', 64);
       const target = targetRegistry.getTarget(targetId);
@@ -330,8 +387,8 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
         res.status(404).json({ error: `Unknown targetId "${targetId}".` });
         return;
       }
-      if (!isAllowedTarget(targetId, req.authUser?.uid)) {
-        res.status(403).json({ error: 'Target belongs to another operator.' });
+      if (!isAllowedTarget(targetId, req.authUser, true)) {
+        res.status(403).json({ error: 'Updating policy on a shared or unowned target requires administrator authorization.' });
         return;
       }
       const mode = cleanStr(req.body?.mode, 'assisted-repair', 40) as AutomationMode;
@@ -352,7 +409,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
         });
         res.json({ policy });
       } catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+        res.status(400).json({ error: sanitizeRepairError(err, 'Unable to update automation policy.') });
       }
     }
   );

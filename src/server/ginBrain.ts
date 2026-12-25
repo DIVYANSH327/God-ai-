@@ -1,6 +1,10 @@
 import dns from 'node:dns/promises';
-import { GoogleGenAI, Type } from '@google/genai';
-import { GOD_CORE_MODEL } from '../shared/godCoreLogic.ts';
+import { Type } from '@google/genai';
+import {
+  getServerGeminiClient,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from './geminiClient.ts';
 import {
   GIN_SCHEMA_LIMITS,
   isPrivateOrReservedIp,
@@ -17,28 +21,6 @@ import type {
   RobotsCheckResult,
 } from '../shared/ginTypes.ts';
 import { isSafeExternalUrl, sanitizeBoundedString } from '../shared/validation.ts';
-
-let sharedBrainClient: GoogleGenAI | null = null;
-
-function getBrainClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Configure your Gemini API key in Settings > Secrets.'
-    );
-  }
-  if (!sharedBrainClient) {
-    sharedBrainClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return sharedBrainClient;
-}
 
 export interface GroundedResearchOutput {
   query: string;
@@ -84,7 +66,8 @@ function extractDomain(uri: string): string {
  * returns verifiable groundingChunks source citations, and separates facts from predictions.
  */
 export async function executeGroundedWebResearch(query: string): Promise<GroundedResearchOutput> {
-  const ai = getBrainClient();
+  const ai = getServerGeminiClient();
+  const model = resolveGeminiModel();
 
   const prompt = `Conduct a rigorous public intelligence research synthesis on the following topic:
 "${query}"
@@ -102,15 +85,19 @@ Structure your response using these EXACT Markdown headings:
 ## Knowledge Entities
 - Format each bullet strictly as: Entity Name | type (concept/organization/technology/threat/protocol) | Concise factual claim`;
 
-  const response = await ai.models.generateContent({
-    model: GOD_CORE_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are GOD Internet Explorer inside AI GOD GIN v0.2. Ground claims in Google Search results, distinguish verified facts from analytical predictions, and never fabricate URLs.',
-      tools: [{ googleSearch: {} }],
-    },
-  });
+  const response = await withGeminiTimeoutAndRetry(
+    () =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are GOD Internet Explorer inside AI GOD GIN v0.2. Ground claims in Google Search results, distinguish verified facts from analytical predictions, and never fabricate URLs.',
+          tools: [{ googleSearch: {} }],
+        },
+      }),
+    { operationName: 'gin_grounded_web_research' }
+  );
 
   const text = (response.text || '').trim();
   const rawChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
@@ -269,59 +256,64 @@ export async function inspectPublicRobotsTxt(rawUrl: string): Promise<RobotsChec
  * GOD Central Brain: Generates a verified multi-agent research & analysis plan via structured JSON.
  */
 export async function generateBrainResearchPlan(objective: string): Promise<BrainResearchPlan> {
-  const ai = getBrainClient();
+  const ai = getServerGeminiClient();
+  const model = resolveGeminiModel();
 
-  const response = await ai.models.generateContent({
-    model: GOD_CORE_MODEL,
-    contents: `Create a structured Global Research & Intelligence (GRI v0.5 / GIN) research and verification plan for:
+  const response = await withGeminiTimeoutAndRetry(
+    () =>
+      ai.models.generateContent({
+        model,
+        contents: `Create a structured Global Research & Intelligence (GRI v0.5 / GIN) research and verification plan for:
 "${objective}"
 
 Assign steps only to valid modules: GOD Research Brain, GOD Internet Explorer, Frontend & Backend Intelligence, Server Intelligence, Security Research (CVE/KEV), Global Knowledge Graph, GOD Network Observer, GOD Behaviour Engine, or Continuous Research. Be honest about what executes now in v0.5 (ready_v02) vs prototype/planned.`,
-    config: {
-      systemInstruction:
-        'You are GOD Research Brain (GRI v0.5). Produce concise, verifiable, strictly defensive intelligence plans that respect robots.txt, rate limits, and authorization boundaries.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          objective: { type: Type.STRING },
-          strategySummary: { type: Type.STRING },
-          confidenceScore: { type: Type.INTEGER },
-          steps: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                stepNumber: { type: Type.INTEGER },
-                agentModule: { type: Type.STRING },
-                objective: { type: Type.STRING },
-                verificationCriteria: { type: Type.STRING },
-                status: { type: Type.STRING },
+        config: {
+          systemInstruction:
+            'You are GOD Research Brain (GRI v0.5). Produce concise, verifiable, strictly defensive intelligence plans that respect robots.txt, rate limits, and authorization boundaries.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              objective: { type: Type.STRING },
+              strategySummary: { type: Type.STRING },
+              confidenceScore: { type: Type.INTEGER },
+              steps: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    stepNumber: { type: Type.INTEGER },
+                    agentModule: { type: Type.STRING },
+                    objective: { type: Type.STRING },
+                    verificationCriteria: { type: Type.STRING },
+                    status: { type: Type.STRING },
+                  },
+                  required: [
+                    'stepNumber',
+                    'agentModule',
+                    'objective',
+                    'verificationCriteria',
+                    'status',
+                  ],
+                },
               },
-              required: [
-                'stepNumber',
-                'agentModule',
-                'objective',
-                'verificationCriteria',
-                'status',
-              ],
+              verificationChecklist: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
             },
-          },
-          verificationChecklist: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
+            required: [
+              'objective',
+              'strategySummary',
+              'confidenceScore',
+              'steps',
+              'verificationChecklist',
+            ],
           },
         },
-        required: [
-          'objective',
-          'strategySummary',
-          'confidenceScore',
-          'steps',
-          'verificationChecklist',
-        ],
-      },
-    },
-  });
+      }),
+    { operationName: 'gin_research_plan' }
+  );
 
   const parsed = JSON.parse((response.text || '{}').trim()) as Partial<BrainResearchPlan>;
   const rawSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
@@ -362,7 +354,8 @@ export async function analyzeTelemetryWithBrain(
   const baseline = synthesizeDeterministicBehaviourInsight(assets);
 
   try {
-    const ai = getBrainClient();
+    const ai = getServerGeminiClient();
+    const model = resolveGeminiModel();
     const compactAssets = assets.slice(0, 12).map((a) => ({
       hostname: a.hostname,
       scope: a.authorizedScope,
@@ -374,29 +367,33 @@ export async function analyzeTelemetryWithBrain(
       anomalyScore: a.anomalyScore,
     }));
 
-    const response = await ai.models.generateContent({
-      model: GOD_CORE_MODEL,
-      contents: `Analyze this authorized passive network metadata inventory and recent public research context. Strictly separate factual observations from predictions and provide a calibrated confidence score (0-100).
+    const response = await withGeminiTimeoutAndRetry(
+      () =>
+        ai.models.generateContent({
+          model,
+          contents: `Analyze this authorized passive network metadata inventory and recent public research context. Strictly separate factual observations from predictions and provide a calibrated confidence score (0-100).
 
 Authorized Assets: ${JSON.stringify(compactAssets)}
 Recent Research Topics: ${JSON.stringify(recentResearchQueries.slice(0, 5))}`,
-      config: {
-        systemInstruction:
-          'You are GOD Behaviour Engine (GIN v0.2). Analyze only the provided authorized metadata. Never invent packet contents. Clearly separate verified facts from predictions.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            explanation: { type: Type.STRING },
-            confidenceScore: { type: Type.INTEGER },
-            facts: { type: Type.ARRAY, items: { type: Type.STRING } },
-            predictions: { type: Type.ARRAY, items: { type: Type.STRING } },
+          config: {
+            systemInstruction:
+              'You are GOD Behaviour Engine (GIN v0.2). Analyze only the provided authorized metadata. Never invent packet contents. Clearly separate verified facts from predictions.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+                confidenceScore: { type: Type.INTEGER },
+                facts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                predictions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['title', 'explanation', 'confidenceScore', 'facts', 'predictions'],
+            },
           },
-          required: ['title', 'explanation', 'confidenceScore', 'facts', 'predictions'],
-        },
-      },
-    });
+        }),
+      { operationName: 'gin_telemetry_analysis' }
+    );
 
     const parsed = JSON.parse((response.text || '{}').trim()) as {
       title?: string;

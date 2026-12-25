@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import type { ConnectionOptions } from 'node:tls';
 import type { PoolConfig } from 'pg';
+import { isManagedContainerRuntime } from '../server/localRuntime.ts';
 
 export type PostgresSslMode = 'disable' | 'require' | 'verify-ca' | 'verify-full';
 
@@ -51,10 +52,16 @@ function readPemInput(
   return undefined;
 }
 
+export function isCloudSqlProxySocketPath(host: string | undefined): boolean {
+  if (!host) return false;
+  const trimmed = host.trim();
+  return trimmed.startsWith('/cloudsql/') || trimmed.startsWith('/app/cloudsql/');
+}
+
 export function isCloudSqlUnixSocketHost(host: string | undefined): boolean {
   if (!host) return false;
   const trimmed = host.trim();
-  return trimmed.startsWith('/cloudsql/') || trimmed.startsWith('/var/run/postgresql');
+  return isCloudSqlProxySocketPath(trimmed) || trimmed.startsWith('/var/run/postgresql');
 }
 
 export interface ResolvedPostgresTlsConfig {
@@ -70,7 +77,8 @@ export interface ResolvedPostgresTlsConfig {
  * Production fail-closed rules (`NODE_ENV === 'production'`):
  * - Defaults to `verify-full` for TCP hosts.
  * - Rejects `SQL_SSL_MODE=disable` on TCP hosts (only permitted on Cloud SQL Auth Proxy Unix sockets
- *   when `SQL_ALLOW_UNIX_SOCKET_NO_TLS=true`, because the proxy sidecar terminates mTLS).
+ *   when `SQL_ALLOW_UNIX_SOCKET_NO_TLS=true`, or by default in managed Cloud Run runtimes on
+ *   `/cloudsql/` or `/app/cloudsql/` sockets where the proxy sidecar terminates mTLS).
  * - Rejects `SQL_SSL_REJECT_UNAUTHORIZED=false` in production.
  * - Requires a valid CA PEM bundle when `SQL_SSL_MODE=verify-ca` or `SQL_SSL_REQUIRE_CA=true`.
  * - Rejects incomplete mutual-TLS config (cert without key or key without cert).
@@ -80,8 +88,11 @@ export function resolvePostgresTlsConfig(
 ): ResolvedPostgresTlsConfig {
   const isProduction = (env.NODE_ENV || 'development').trim().toLowerCase() === 'production';
   const host = env.SQL_HOST?.trim();
+  const proxySocketTransport = isCloudSqlProxySocketPath(host);
   const unixSocketTransport = isCloudSqlUnixSocketHost(host);
-  const allowUnixSocketNoTls = env.SQL_ALLOW_UNIX_SOCKET_NO_TLS === 'true';
+  const allowUnixSocketNoTls =
+    env.SQL_ALLOW_UNIX_SOCKET_NO_TLS === 'true' ||
+    (proxySocketTransport && isManagedContainerRuntime(env));
 
   const rawMode = env.SQL_SSL_MODE?.trim().toLowerCase();
   let mode: PostgresSslMode;

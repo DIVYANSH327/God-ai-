@@ -1,10 +1,13 @@
-import { GoogleGenAI } from '@google/genai';
-import { GOD_CORE_MODEL } from '../../shared/godCoreLogic.ts';
 import {
   INITIAL_GODX_KNOWLEDGE_DOCS,
   defaultKnowledgeVectorAdapter,
 } from '../../godx-llm/knowledgeRetrieval.ts';
 import { redactSecrets } from '../../cli/redact.ts';
+import {
+  getServerGeminiClient,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from '../geminiClient.ts';
 import type {
   AutomationPolicy,
   DiagnosticReport,
@@ -26,19 +29,21 @@ async function defaultGeminiTextGenerator(params: {
   systemInstruction: string;
   prompt: string;
 }): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY not configured');
-  }
-  const ai = new GoogleGenAI({ apiKey });
-  const response = await ai.models.generateContent({
-    model: GOD_CORE_MODEL,
-    contents: params.prompt,
-    config: {
-      systemInstruction: params.systemInstruction,
-      responseMimeType: 'application/json',
-    },
-  });
+  const ai = getServerGeminiClient();
+  const model = resolveGeminiModel();
+  const response = await withGeminiTimeoutAndRetry(
+    (abortSignal) =>
+      ai.models.generateContent({
+        model,
+        contents: params.prompt,
+        config: {
+          systemInstruction: params.systemInstruction,
+          responseMimeType: 'application/json',
+          abortSignal,
+        },
+      }),
+    { operationName: 'repair_ai_diagnostics' }
+  );
   return response.text || '';
 }
 

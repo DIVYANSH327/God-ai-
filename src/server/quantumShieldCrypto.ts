@@ -302,6 +302,7 @@ export interface QuantumShieldOptions {
   stateStore?: SecurityStateStore;
   kmsProvider?: KmsProvider;
   verifyKmsOnStartup?: boolean;
+  allowManagedSoftwareKek?: boolean;
 }
 
 export interface RevokeKeyVersionOptions {
@@ -345,7 +346,11 @@ export class QuantumShieldEngine {
     const configuredKms = (options?.kmsKeyResource ?? process.env.GOD_KMS_KEY_RESOURCE ?? '').trim();
 
     if (options?.kmsProvider) {
-      if (this.nodeEnv === 'production' && !options.kmsProvider.isProductionSafe) {
+      if (
+        this.nodeEnv === 'production' &&
+        !options.kmsProvider.isProductionSafe &&
+        !options.allowManagedSoftwareKek
+      ) {
         throw new Error(
           'Production requires a Google Cloud KMS provider. Refusing non-production KMS adapter.'
         );
@@ -2646,7 +2651,9 @@ export class QuantumShieldEngine {
       summary:
         this.kmsMode === 'google_cloud_kms'
           ? `Google Cloud KMS envelope encryption is active with ${this.stateStore.backendKind} shared state. Historical decrypt_only versions remain readable for zero-downtime re-wrapping.`
-          : `Development ephemeral KEK mode active (non-production; state backend=${this.stateStore.backendKind}). Configure GOD_KMS_KEY_RESOURCE and Google Secret Manager before production Cloud Run deployment.`,
+          : this.nodeEnv === 'production'
+            ? `Managed container software KEK mode active (Cloud KMS not configured; state backend=${this.stateStore.backendKind}). Configure GOD_KMS_KEY_RESOURCE to enable Google Cloud KMS envelope encryption.`
+            : `Development ephemeral KEK mode active (non-production; state backend=${this.stateStore.backendKind}). Configure GOD_KMS_KEY_RESOURCE and Google Secret Manager before production Cloud Run deployment.`,
     };
 
     return {

@@ -19,9 +19,10 @@ export function createQuantumShieldRouter(
       const shield = getQuantumShield();
       res.json(shield.getPublicHealthStatus());
     } catch (err) {
+      console.error('[GOD-X Quantum Shield] Health check error:', err);
       res.status(503).json({
         status: 'degraded',
-        error: err instanceof Error ? err.message : 'Quantum Shield security state unavailable.',
+        error: 'Quantum Shield security state unavailable.',
       });
     }
   });
@@ -35,8 +36,9 @@ export function createQuantumShieldRouter(
         const shield = getQuantumShield();
         res.json(await shield.getStatusSnapshotAsync(req));
       } catch (err) {
+        console.error('[GOD-X Quantum Shield] Status snapshot error:', err);
         res.status(503).json({
-          error: err instanceof Error ? err.message : 'Quantum Shield security state unavailable.',
+          error: 'Quantum Shield security state unavailable.',
         });
       }
     }

@@ -1,5 +1,10 @@
-import { GoogleGenAI, Type } from '@google/genai';
-import { GOD_CORE_MODEL } from '../shared/godCoreLogic.ts';
+import { Type } from '@google/genai';
+import {
+  getServerGeminiClient,
+  isGeminiConfigured,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from './geminiClient.ts';
 import {
   buildIncidentTimeline,
   mapHeuristicMitreTechniques,
@@ -16,19 +21,6 @@ import type {
   SentinelEventRecord,
   SentinelIncidentRecord,
 } from '../shared/sentinelTypes.ts';
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
 
 export interface BrainInvestigationResult {
   title: string;
@@ -155,10 +147,11 @@ export async function runSentinelBrainInvestigation(input: {
     };
   };
 
-  const ai = getGeminiClient();
-  if (!ai) {
+  if (!isGeminiConfigured()) {
     return fallbackResult();
   }
+  const ai = getServerGeminiClient();
+  const model = resolveGeminiModel();
 
   const evidencePacket = {
     focusTitle: input.focusTitle || 'Multi-signal defensive investigation',
@@ -205,12 +198,15 @@ export async function runSentinelBrainInvestigation(input: {
   ].join(' ');
 
   try {
-    const response = await ai.models.generateContent({
-      model: GOD_CORE_MODEL,
-      contents: `Execute defensive investigation using this GOD Sentinel evidence packet${playbook ? ` following the "${playbook.name}" playbook` : ''}:\n${JSON.stringify(evidencePacket)}`,
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
+    const response = await withGeminiTimeoutAndRetry(
+      (abortSignal) =>
+        ai.models.generateContent({
+          model,
+          contents: `Execute defensive investigation using this GOD Sentinel evidence packet${playbook ? ` following the "${playbook.name}" playbook` : ''}:\n${JSON.stringify(evidencePacket)}`,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            abortSignal,
         responseSchema: {
           type: Type.OBJECT,
           properties: {
@@ -277,8 +273,10 @@ export async function runSentinelBrainInvestigation(input: {
             'recommendedHumanActions',
           ],
         },
-      },
-    });
+          },
+        }),
+      { operationName: 'sentinel_brain_investigation' }
+    );
 
     const parsed = JSON.parse(response.text || '{}') as Partial<BrainInvestigationResult>;
     const validAgentIds = new Set(input.agents.map((a) => a.id));

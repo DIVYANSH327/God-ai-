@@ -1,11 +1,17 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
-  GoogleGenAI,
   Type,
   type Content,
   type FunctionDeclaration,
 } from '@google/genai';
-import { GOD_CORE_MODEL, GOD_CORE_VERSION } from '../shared/godCoreLogic.ts';
+import { GOD_CORE_VERSION } from '../shared/godCoreLogic.ts';
+import {
+  formatSafeGeminiError,
+  getServerGeminiClient,
+  isGeminiConfigured,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from './geminiClient.ts';
 import {
   DEFAULT_GOD_VOICE,
   GOD_FIRST_GREETING,
@@ -31,6 +37,11 @@ import {
   NATIVE_SPECIALIST_AGENTS,
 } from '../shared/multiAgentLogic.ts';
 import {
+  createOperationRateLimiter,
+  type OperationRateLimitConsumer,
+} from './authMiddleware.ts';
+import { getQuantumShield } from './quantumShieldCrypto.ts';
+import {
   createEmergencyStopGuard,
   defaultEmergencyStopStore,
   type EmergencyStopPolicyStore,
@@ -43,50 +54,7 @@ export interface VoiceAuthenticatedRequest extends Request {
   };
 }
 
-let voiceAiClient: GoogleGenAI | null = null;
-let voiceTtsClient: GoogleGenAI | null = null;
-
-function getVoiceAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Configure your Gemini API key in Settings > Secrets.'
-    );
-  }
-  if (!voiceAiClient) {
-    voiceAiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return voiceAiClient;
-}
-
-// speechMetadata and speechConfig require v1beta on @google/genai >= 3.0.0
-function getVoiceTtsClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Configure your Gemini API key in Settings > Secrets.'
-    );
-  }
-  if (!voiceTtsClient) {
-    voiceTtsClient = new GoogleGenAI({
-      apiKey,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return voiceTtsClient;
-}
+// Use centralized server-side Gemini client; speechMetadata/speechConfig require v1beta on @google/genai >= 3.0.0
 
 const VALID_VOICE_NAMES = new Set<GeminiVoiceName>(['Kore', 'Zephyr', 'Fenrir', 'Charon', 'Puck']);
 
@@ -181,7 +149,11 @@ const VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
 
 export interface VoiceRouterOptions {
   emergencyStopStore?: EmergencyStopPolicyStore;
+  consumeRateLimit?: OperationRateLimitConsumer;
 }
+
+const defaultVoiceRateLimitConsumer: OperationRateLimitConsumer = (params) =>
+  getQuantumShield().getStateStore().rateLimits.consume(params);
 
 export function createVoiceRouter(
   requireVerifiedFirebaseUser: (
@@ -192,9 +164,28 @@ export function createVoiceRouter(
   options?: VoiceRouterOptions
 ): express.Router {
   const router = express.Router();
+  const consumeRateLimit = options?.consumeRateLimit ?? defaultVoiceRateLimitConsumer;
   const enforceEmergencyStop = createEmergencyStopGuard({
     store: options?.emergencyStopStore ?? defaultEmergencyStopStore,
     actionLabel: 'GOD Voice',
+  });
+  const voiceConverseRateLimit = createOperationRateLimiter({
+    operation: 'voice_converse',
+    maxRequests: 20,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const voiceTranscribeRateLimit = createOperationRateLimiter({
+    operation: 'voice_transcribe',
+    maxRequests: 15,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const voiceSpeakRateLimit = createOperationRateLimiter({
+    operation: 'voice_speak',
+    maxRequests: 20,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
   });
 
   // Allow up to 4MB audio upload on /transcribe specifically, 512KB for other voice routes
@@ -203,13 +194,12 @@ export function createVoiceRouter(
 
   // GET /api/voice/status — non-sensitive capability report
   router.get('/status', (_req: Request, res: Response) => {
-    const geminiConfigured = Boolean(
-      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-    );
+    const geminiConfigured = isGeminiConfigured();
+    const chatModel = resolveGeminiModel();
     res.json({
       version: VOICE_ENGINE_VERSION,
       geminiConfigured,
-      chatModel: GOD_CORE_MODEL,
+      chatModel,
       ttsModel: 'gemini-3.8-flash-lite-tts',
       transcribeModel: 'gemini-3.5-transcribe',
       defaultVoice: DEFAULT_GOD_VOICE,
@@ -224,6 +214,7 @@ export function createVoiceRouter(
     '/converse',
     requireVerifiedFirebaseUser,
     enforceEmergencyStop,
+    voiceConverseRateLimit,
     async (req: VoiceAuthenticatedRequest, res: Response) => {
 
       const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
@@ -257,20 +248,25 @@ export function createVoiceRouter(
       }
       contents.push({ role: 'user', parts: [{ text: rawText }] });
 
+      const chatModel = resolveGeminiModel();
       try {
-        const ai = getVoiceAiClient();
+        const ai = getServerGeminiClient();
         const hasGreeted = contents.length > 1;
         const systemInstruction = buildGodVoiceSystemInstruction(detectedLang, { hasGreeted });
         const tools = [{ functionDeclarations: VOICE_TOOL_DECLARATIONS }];
 
-        const firstResp = await ai.models.generateContent({
-          model: GOD_CORE_MODEL,
-          contents,
-          config: {
-            systemInstruction,
-            tools,
-          },
-        });
+        const firstResp = await withGeminiTimeoutAndRetry(
+          () =>
+            ai.models.generateContent({
+              model: chatModel,
+              contents,
+              config: {
+                systemInstruction,
+                tools,
+              },
+            }),
+          { operationName: 'voice_converse_turn1' }
+        );
 
         const toolsUsed: Array<{ name: string; summary: string }> = [];
         const fnCalls = firstResp.functionCalls;
@@ -462,21 +458,25 @@ export function createVoiceRouter(
             }
           }
 
-          const secondResp = await ai.models.generateContent({
-            model: GOD_CORE_MODEL,
-            contents: [
-              ...contents,
-              firstResp.candidates[0].content,
-              {
-                role: 'user',
-                parts: responseParts,
-              },
-            ],
-            config: {
-              systemInstruction,
-              tools,
-            },
-          });
+          const secondResp = await withGeminiTimeoutAndRetry(
+            () =>
+              ai.models.generateContent({
+                model: chatModel,
+                contents: [
+                  ...contents,
+                  firstResp.candidates![0].content!,
+                  {
+                    role: 'user',
+                    parts: responseParts,
+                  },
+                ],
+                config: {
+                  systemInstruction,
+                  tools,
+                },
+              }),
+            { operationName: 'voice_converse_turn2' }
+          );
 
           const replyText = (secondResp.text || '').trim();
           res.json({
@@ -485,7 +485,7 @@ export function createVoiceRouter(
               replyText ||
               'I completed the live lookup, but no spoken summary was returned. Please ask again.',
             language: detectSpokenLanguage(replyText || rawText, langPref),
-            modelUsed: GOD_CORE_MODEL,
+            modelUsed: chatModel,
             godVersion: GOD_CORE_VERSION,
             toolsUsed,
           });
@@ -497,12 +497,12 @@ export function createVoiceRouter(
           ok: true,
           reply: directText || 'I heard you clearly, please say that again.',
           language: detectSpokenLanguage(directText || rawText, langPref),
-          modelUsed: GOD_CORE_MODEL,
+          modelUsed: chatModel,
           godVersion: GOD_CORE_VERSION,
           toolsUsed,
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'GOD Voice reasoning request failed.';
+        const msg = formatSafeGeminiError(err, chatModel);
         res.status(502).json({ error: msg });
       }
     }
@@ -513,6 +513,7 @@ export function createVoiceRouter(
     '/transcribe',
     requireVerifiedFirebaseUser,
     enforceEmergencyStop,
+    voiceTranscribeRateLimit,
     async (req: VoiceAuthenticatedRequest, res: Response) => {
       const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
       const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/webm';
@@ -525,23 +526,27 @@ export function createVoiceRouter(
       }
 
       try {
-        const ai = getVoiceAiClient();
-        const resp = await ai.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: cleanMime,
-                  data: audioBase64,
-                },
+        const ai = getServerGeminiClient();
+        const resp = await withGeminiTimeoutAndRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-3.5-transcribe',
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: cleanMime,
+                      data: audioBase64,
+                    },
+                  },
+                  {
+                    text: 'Transcribe this spoken audio accurately in its original language (English or Hindi). Return only the spoken transcript text with no extra commentary.',
+                  },
+                ],
               },
-              {
-                text: 'Transcribe this spoken audio accurately in its original language (English or Hindi). Return only the spoken transcript text with no extra commentary.',
-              },
-            ],
-          },
-        });
+            }),
+          { operationName: 'voice_transcribe' }
+        );
         const transcript = (resp.text || '').trim();
         res.json({
           ok: true,
@@ -549,7 +554,7 @@ export function createVoiceRouter(
           language: detectSpokenLanguage(transcript, 'auto'),
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Audio transcription failed.';
+        const msg = formatSafeGeminiError(err, 'gemini-3.5-transcribe');
         res.status(502).json({ error: msg });
       }
     }
@@ -560,6 +565,7 @@ export function createVoiceRouter(
     '/speak',
     requireVerifiedFirebaseUser,
     enforceEmergencyStop,
+    voiceSpeakRateLimit,
     async (req: VoiceAuthenticatedRequest, res: Response) => {
 
       const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
@@ -575,34 +581,38 @@ export function createVoiceRouter(
       const lang = req.body?.language === 'hi' ? 'hi' : 'en';
 
       try {
-        const ttsAi = getVoiceTtsClient();
-        const response = await ttsAi.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
+        const ttsAi = getServerGeminiClient({ apiVersion: 'v1beta' });
+        const response = await withGeminiTimeoutAndRetry(
+          () =>
+            ttsAi.models.generateContent({
+              model: 'gemini-3.8-flash-lite-tts',
+              contents: [
                 {
-                  text: rawText,
-                  speechMetadata: {
-                    style:
-                      lang === 'hi'
-                        ? GOD_VOICE_DELIVERY_STYLE_HI
-                        : GOD_VOICE_DELIVERY_STYLE_EN,
-                  },
+                  role: 'user',
+                  parts: [
+                    {
+                      text: rawText,
+                      speechMetadata: {
+                        style:
+                          lang === 'hi'
+                            ? GOD_VOICE_DELIVERY_STYLE_HI
+                            : GOD_VOICE_DELIVERY_STYLE_EN,
+                      },
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName },
+                  },
+                },
               },
-            },
-          },
-        });
+            }),
+          { operationName: 'voice_speak' }
+        );
 
         const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
         if (!base64Audio) {
@@ -618,7 +628,7 @@ export function createVoiceRouter(
           modelUsed: 'gemini-3.8-flash-lite-tts',
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gemini TTS synthesis failed.';
+        const msg = formatSafeGeminiError(err, 'gemini-3.8-flash-lite-tts');
         res.status(502).json({ error: msg });
       }
     }

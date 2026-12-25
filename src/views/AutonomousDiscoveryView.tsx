@@ -23,6 +23,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { sanitizeClientErrorMessage } from '../lib/piiRedaction';
 import { useGodWorkspace } from '../context/GodWorkspaceContext';
 import { useSentinel } from '../context/SentinelContext';
 import {
@@ -123,6 +124,11 @@ export const AutonomousDiscoveryView: React.FC = () => {
         };
       });
       setAssets(list);
+    },
+    (err) => {
+      const safeMsg = sanitizeClientErrorMessage(err);
+      console.error('discoveredAssets listener error:', safeMsg);
+      setFeedback({ type: 'err', text: `Firestore read error on discoveredAssets: ${safeMsg}` });
     });
 
     const unsubRuns = onSnapshot(runQuery, (snap) => {
@@ -142,6 +148,11 @@ export const AutonomousDiscoveryView: React.FC = () => {
         };
       });
       setRuns(list);
+    },
+    (err) => {
+      const safeMsg = sanitizeClientErrorMessage(err);
+      console.error('discoveryRuns listener error:', safeMsg);
+      setFeedback({ type: 'err', text: `Firestore read error on discoveryRuns: ${safeMsg}` });
     });
 
     return () => {

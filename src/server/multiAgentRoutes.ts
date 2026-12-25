@@ -16,6 +16,12 @@ import {
   runGodCommanderMission,
 } from './multiAgentOrchestrator.ts';
 import {
+  createOperationRateLimiter,
+  type OperationRateLimitConsumer,
+} from './authMiddleware.ts';
+import { getQuantumShield } from './quantumShieldCrypto.ts';
+import { isGeminiConfigured, redactSensitiveTokens } from './geminiClient.ts';
+import {
   createEmergencyStopGuard,
   defaultEmergencyStopStore,
   type EmergencyStopPolicyStore,
@@ -30,7 +36,11 @@ export interface MultiAgentAuthenticatedRequest extends Request {
 
 export interface MultiAgentRouterOptions {
   emergencyStopStore?: EmergencyStopPolicyStore;
+  consumeRateLimit?: OperationRateLimitConsumer;
 }
+
+const defaultMultiAgentRateLimitConsumer: OperationRateLimitConsumer = (params) =>
+  getQuantumShield().getStateStore().rateLimits.consume(params);
 
 export function createMultiAgentRouter(
   requireVerifiedFirebaseUser: (
@@ -41,16 +51,27 @@ export function createMultiAgentRouter(
   options?: MultiAgentRouterOptions
 ): express.Router {
   const router = express.Router();
+  const consumeRateLimit = options?.consumeRateLimit ?? defaultMultiAgentRateLimitConsumer;
   const enforceEmergencyStop = createEmergencyStopGuard({
     store: options?.emergencyStopStore ?? defaultEmergencyStopStore,
     actionLabel: 'multi-agent mission execution',
   });
+  const missionExecuteRateLimit = createOperationRateLimiter({
+    operation: 'multi_agent_execute',
+    maxRequests: 10,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
+  const missionControlRateLimit = createOperationRateLimiter({
+    operation: 'multi_agent_control',
+    maxRequests: 30,
+    windowMs: 60_000,
+    consume: consumeRateLimit,
+  });
 
   // Read-only non-sensitive registry & architecture metadata
   router.get('/registry', (_req: Request, res: Response) => {
-    const geminiConfigured = Boolean(
-      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-    );
+    const geminiConfigured = isGeminiConfigured();
     res.json({
       version: MULTI_AGENT_ENGINE_VERSION,
       geminiConfigured,
@@ -82,6 +103,7 @@ export function createMultiAgentRouter(
     '/missions/execute',
     requireVerifiedFirebaseUser,
     enforceEmergencyStop,
+    missionExecuteRateLimit,
     async (req: MultiAgentAuthenticatedRequest, res: Response) => {
       const uid = req.authUser!.uid;
       const body = req.body || {};
@@ -127,7 +149,9 @@ export function createMultiAgentRouter(
           mission,
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Mission execution failed.';
+        const msg = redactSensitiveTokens(
+          err instanceof Error ? err.message : 'Mission execution failed.'
+        ).slice(0, 320);
         const status =
           msg.includes('Emergency Stop')
             ? 423
@@ -147,6 +171,7 @@ export function createMultiAgentRouter(
   router.post(
     '/missions/:missionId/control',
     requireVerifiedFirebaseUser,
+    missionControlRateLimit,
     (req: MultiAgentAuthenticatedRequest, res: Response) => {
       const uid = req.authUser!.uid;
       const missionId = String(req.params.missionId || '').trim();

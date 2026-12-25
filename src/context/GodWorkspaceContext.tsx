@@ -36,6 +36,7 @@ import {
   handleFirestoreError,
   testFirestoreConnection,
 } from '../lib/firebase';
+import { sanitizeClientErrorMessage } from '../lib/piiRedaction';
 import {
   canQueryCloudConversation,
   isPreviewConversationId,
@@ -544,7 +545,13 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
         setBootstrapReadyUid(user.uid);
       } catch (err) {
         setAuthReady(true);
-        handleFirestoreError(err, OperationType.WRITE, `${userPath} | ${privatePath}`);
+        const safeMsg = sanitizeClientErrorMessage(err);
+        setAuthError(`Could not initialize Cloud Firestore workspace: ${safeMsg}`);
+        try {
+          handleFirestoreError(err, OperationType.WRITE, `${userPath} | ${privatePath}`);
+        } catch {
+          // Already logged PII-redacted context via handleFirestoreError; avoid unhandled rejection in async auth listener.
+        }
       }
 
       setAuthReady(true);
@@ -804,10 +811,43 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request' || rawMsg.includes('popup-closed-by-user')) {
+        return;
       }
+
+      if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
+        const currentHost =
+          typeof window !== 'undefined' && window.location?.hostname
+            ? window.location.hostname
+            : 'this domain';
+        setAuthError(
+          `Sign-in blocked (auth/unauthorized-domain): "${currentHost}" is not authorized in Firebase Authentication. Add "${currentHost}" under Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+        return;
+      }
+
+      if (code === 'auth/popup-blocked') {
+        setAuthError('Google Sign-In pop-up was blocked by the browser. Allow pop-ups for this site and try again.');
+        return;
+      }
+
+      if (code === 'auth/operation-not-allowed') {
+        setAuthError('Google Sign-In is currently disabled in Firebase Console → Authentication → Sign-in method.');
+        return;
+      }
+
+      if (code === 'auth/network-request-failed') {
+        setAuthError('Network error while contacting Firebase Authentication. Check your connection or browser content blockers and try again.');
+        return;
+      }
+
+      setAuthError(sanitizeClientErrorMessage(rawMsg));
     }
   }, []);
 

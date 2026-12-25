@@ -1,5 +1,9 @@
-import { GoogleGenAI, Type } from '@google/genai';
-import { GOD_CORE_MODEL } from '../shared/godCoreLogic.ts';
+import { Type } from '@google/genai';
+import {
+  getServerGeminiClient,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from './geminiClient.ts';
 import {
   DEFAULT_EXECUTION_BUDGET,
   NATIVE_SPECIALIST_AGENTS,
@@ -39,28 +43,6 @@ import { recordDigitalCoreAudit } from './digitalCore/auditLedger.ts';
 import type { AgentMessageEnvelope } from './digitalCore/types.ts';
 
 const NATIVE_AGENT_ID_SET = new Set(NATIVE_SPECIALIST_AGENTS.map((s) => s.id));
-
-let orchestratorAiClient: GoogleGenAI | null = null;
-
-function getOrchestratorAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Configure your Gemini API key in Settings > Secrets.'
-    );
-  }
-  if (!orchestratorAiClient) {
-    orchestratorAiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return orchestratorAiClient;
-}
 
 export interface ExecuteMissionInput {
   userId: string;
@@ -297,7 +279,8 @@ async function createCommanderPlan(params: {
   });
 
   try {
-    const ai = getOrchestratorAiClient();
+    const ai = getServerGeminiClient();
+    const model = resolveGeminiModel();
     const agentCatalogText = params.enabledSpecs
       .map(
         (s) =>
@@ -328,36 +311,40 @@ Rules:
 - Never assign recon_agent unless Target Scope is non-empty AND Scope Authorization Confirmed is YES.
 - Only select agent IDs from the Enabled Specialist Agents list.`;
 
-    const resp = await ai.models.generateContent({
-      model: GOD_CORE_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are GOD Commander, the central multi-agent orchestrator inside GOD-X. Output valid JSON plans only.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            steps: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  taskId: { type: Type.STRING },
-                  agentId: { type: Type.STRING },
-                  objective: { type: Type.STRING },
-                  parallelGroup: { type: Type.INTEGER },
-                  rationale: { type: Type.STRING },
-                  requiresApproval: { type: Type.BOOLEAN },
+    const resp = await withGeminiTimeoutAndRetry(
+      () =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are GOD Commander, the central multi-agent orchestrator inside GOD-X. Output valid JSON plans only.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                steps: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      taskId: { type: Type.STRING },
+                      agentId: { type: Type.STRING },
+                      objective: { type: Type.STRING },
+                      parallelGroup: { type: Type.INTEGER },
+                      rationale: { type: Type.STRING },
+                      requiresApproval: { type: Type.BOOLEAN },
+                    },
+                    required: ['taskId', 'agentId', 'objective', 'parallelGroup', 'rationale'],
+                  },
                 },
-                required: ['taskId', 'agentId', 'objective', 'parallelGroup', 'rationale'],
               },
+              required: ['steps'],
             },
           },
-          required: ['steps'],
-        },
-      },
-    });
+        }),
+      { operationName: 'multi_agent_commander_plan' }
+    );
 
     const parsed = safeParseJson<{ steps?: CommanderPlanStep[] }>(resp.text, {});
     const validSteps: CommanderPlanStep[] = [];
@@ -786,43 +773,52 @@ ${
     : 'Handoff budget reached; leave handoff fields empty.'
 }`;
 
-        const ai = getOrchestratorAiClient();
-        const response = await ai.models.generateContent({
-          model: GOD_CORE_MODEL,
-          contents: prompt,
-          config: {
-            systemInstruction: `${params.spec.systemInstructions}
+        const ai = getServerGeminiClient();
+        const model = resolveGeminiModel();
+        const response = await withGeminiTimeoutAndRetry(
+          () =>
+            ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                systemInstruction: `${params.spec.systemInstructions}
 
 STRICT EVIDENCE DISCIPLINE:
 - Never claim a server was accessed, scanned, or secured unless proven in VERIFIED TOOL & ARTIFACT OBSERVATIONS.
 - Place inferences, possible root causes, and unverified assessments strictly in "hypotheses".
 - Identify missing context or verification gaps in "uncertainties".
 - Recommend only defensive, authorized next steps.`,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                summary: { type: Type.STRING },
-                hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
-                contradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
-                uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
-                recommendedNextSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
-                confidenceScore: { type: Type.INTEGER },
-                handoffTargetAgentId: { type: Type.STRING },
-                handoffReason: { type: Type.STRING },
-                handoffObjective: { type: Type.STRING },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    summary: { type: Type.STRING },
+                    hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    contradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    recommendedNextSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    confidenceScore: { type: Type.INTEGER },
+                    handoffTargetAgentId: { type: Type.STRING },
+                    handoffReason: { type: Type.STRING },
+                    handoffObjective: { type: Type.STRING },
+                  },
+                  required: [
+                    'summary',
+                    'hypotheses',
+                    'contradictions',
+                    'uncertainties',
+                    'recommendedNextSteps',
+                    'confidenceScore',
+                  ],
+                },
               },
-              required: [
-                'summary',
-                'hypotheses',
-                'contradictions',
-                'uncertainties',
-                'recommendedNextSteps',
-                'confidenceScore',
-              ],
-            },
-          },
-        });
+            }),
+          {
+            operationName: `multi_agent_${params.spec.id}`,
+            signal: attemptSignal,
+            maxRetries: 1,
+          }
+        );
 
         const parsed = safeParseJson<Record<string, unknown>>(response.text, {});
         const validated = validateSpecialistOutput({
@@ -1002,7 +998,8 @@ async function synthesizeCommanderResult(params: {
   }
 
   try {
-    const ai = getOrchestratorAiClient();
+    const ai = getServerGeminiClient();
+    const model = resolveGeminiModel();
     const digest = completedOutputs
       .map(
         (o) =>
@@ -1028,37 +1025,41 @@ Synthesize a single unified Commander response that:
 3. Calls out any contradictions or authorization requirements.
 4. Extracts up to 6 clean knowledge relationships (sourceEntity -> relation -> targetEntity) grounded in this mission.`;
 
-    const resp = await ai.models.generateContent({
-      model: GOD_CORE_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are GOD Commander inside GOD-X. Correlate specialist findings calmly, honestly, and accurately. Never fabricate observations or claim unimplemented actions.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            unifiedAnswer: { type: Type.STRING },
-            executiveSummary: { type: Type.STRING },
-            knowledgeRelationships: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  sourceEntity: { type: Type.STRING },
-                  relation: { type: Type.STRING },
-                  targetEntity: { type: Type.STRING },
-                  evidenceBacked: { type: Type.BOOLEAN },
-                  confidence: { type: Type.INTEGER },
+    const resp = await withGeminiTimeoutAndRetry(
+      () =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are GOD Commander inside GOD-X. Correlate specialist findings calmly, honestly, and accurately. Never fabricate observations or claim unimplemented actions.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                unifiedAnswer: { type: Type.STRING },
+                executiveSummary: { type: Type.STRING },
+                knowledgeRelationships: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      sourceEntity: { type: Type.STRING },
+                      relation: { type: Type.STRING },
+                      targetEntity: { type: Type.STRING },
+                      evidenceBacked: { type: Type.BOOLEAN },
+                      confidence: { type: Type.INTEGER },
+                    },
+                    required: ['sourceEntity', 'relation', 'targetEntity', 'evidenceBacked', 'confidence'],
+                  },
                 },
-                required: ['sourceEntity', 'relation', 'targetEntity', 'evidenceBacked', 'confidence'],
               },
+              required: ['unifiedAnswer', 'executiveSummary', 'knowledgeRelationships'],
             },
           },
-          required: ['unifiedAnswer', 'executiveSummary', 'knowledgeRelationships'],
-        },
-      },
-    });
+        }),
+      { operationName: 'multi_agent_synthesis' }
+    );
 
     const parsed = safeParseJson<{
       unifiedAnswer?: string;
@@ -1207,7 +1208,7 @@ export async function runGodCommanderMission(
     outputs: [],
     timeline,
     knowledgeRelationships: [],
-    modelUsed: GOD_CORE_MODEL,
+    modelUsed: resolveGeminiModel(),
     createdAtMs: startedMs,
     updatedAtMs: startedMs,
   };

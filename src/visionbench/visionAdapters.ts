@@ -1,4 +1,10 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  getServerGeminiClient,
+  isGeminiConfigured,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from '../server/geminiClient.ts';
 import { createSeededRng } from './sceneGenerator.ts';
 import type {
   BenchmarkQuestion,
@@ -49,20 +55,24 @@ export class GeminiVisionAdapter implements VisionModelAdapter {
   readonly description =
     'Evaluates the live Gemini multimodal vision model using only the rendered PNG warehouse image and question prompt (zero metadata leakage).';
 
-  private readonly apiKey?: string;
+  private readonly explicitApiKey?: string;
 
-  constructor(apiKey?: string, modelId = 'gemini-4-hydrogen') {
-    this.apiKey = apiKey !== undefined ? apiKey : process.env.GEMINI_API_KEY;
-    this.modelId = modelId;
-    this.id = modelId;
+  constructor(apiKey?: string, modelId?: string) {
+    this.explicitApiKey = apiKey;
+    const resolvedModel = modelId ?? resolveGeminiModel({ overrideEnvVar: 'GOD_VISION_MODEL' });
+    this.modelId = resolvedModel;
+    this.id = resolvedModel;
     this.name =
-      modelId === 'gemini-4-neon'
+      resolvedModel === 'gemini-4-neon'
         ? 'Gemini Vision Pro (Live AI Model)'
         : 'Gemini Vision (Live AI Model)';
   }
 
   isAvailable(): boolean {
-    return Boolean(this.apiKey && this.apiKey.trim().length > 0);
+    if (this.explicitApiKey !== undefined) {
+      return this.explicitApiKey.trim().length > 0 && this.explicitApiKey.trim() !== 'MY_GEMINI_API_KEY';
+    }
+    return isGeminiConfigured();
   }
 
   async answerQuestion(input: VisionModelQueryInput): Promise<VisionModelQueryOutput> {
@@ -73,14 +83,17 @@ export class GeminiVisionAdapter implements VisionModelAdapter {
     }
 
     const startedAt = Date.now();
-    const ai = new GoogleGenAI({
-      apiKey: this.apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    const ai =
+      this.explicitApiKey !== undefined
+        ? new GoogleGenAI({
+            apiKey: this.explicitApiKey.trim(),
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              },
+            },
+          })
+        : getServerGeminiClient();
 
     const formatHint = input.question.allowedAnswers?.length
       ? `Respond with ONLY one of: ${input.question.allowedAnswers.join(', ')}. Do not add explanations.`
@@ -100,23 +113,27 @@ export class GeminiVisionAdapter implements VisionModelAdapter {
       formatHint,
     ].join('\n');
 
-    const response = await ai.models.generateContent({
-      model: this.modelId,
-      contents: [
-        {
-          role: 'user',
-          parts: [
+    const response = await withGeminiTimeoutAndRetry(
+      () =>
+        ai.models.generateContent({
+          model: this.modelId,
+          contents: [
             {
-              inlineData: {
-                mimeType: 'image/png',
-                data: input.imagePngBuffer.toString('base64'),
-              },
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'image/png',
+                    data: input.imagePngBuffer.toString('base64'),
+                  },
+                },
+                { text: prompt },
+              ],
             },
-            { text: prompt },
           ],
-        },
-      ],
-    });
+        }),
+      { operationName: 'vision_adapter_query' }
+    );
 
     const rawText = (response.text ?? '').trim();
     return {

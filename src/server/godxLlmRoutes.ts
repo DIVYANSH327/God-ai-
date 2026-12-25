@@ -1,5 +1,12 @@
 import express, { type Request, type Response, type Router } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import {
+  formatSafeGeminiError,
+  getServerGeminiClient,
+  isGeminiConfigured,
+  redactSensitiveTokens,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from './geminiClient.ts';
 import {
   createOperationRateLimiter,
   type AuthMiddleware,
@@ -87,51 +94,39 @@ export interface GodxLlmRouterOptions {
 const defaultGodxLlmRateLimitConsumer: OperationRateLimitConsumer = (params) =>
   getQuantumShield().getStateStore().rateLimits.consume(params);
 
-let cachedGodxLlmGenAi: GoogleGenAI | null = null;
-
 function isDefaultGeminiConfigured(): boolean {
-  const key = process.env.GEMINI_API_KEY;
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+  return isGeminiConfigured();
 }
 
 async function defaultGenerateHostedGeminiText(params: {
   systemInstruction: string;
   prompt: string;
 }): Promise<{ text: string; modelUsed: string }> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Configure it in Settings > Secrets to run hosted development inference.'
-    );
-  }
-  if (!cachedGodxLlmGenAi) {
-    cachedGodxLlmGenAi = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
+  const ai = getServerGeminiClient();
+  const modelUsed = resolveGeminiModel({ fallbackModel: HOSTED_DEV_GEMINI_MODEL });
 
-  const response = await cachedGodxLlmGenAi.models.generateContent({
-    model: HOSTED_DEV_GEMINI_MODEL,
-    contents: params.prompt,
-    config: {
-      systemInstruction: params.systemInstruction,
-    },
-  });
+  const response = await withGeminiTimeoutAndRetry(
+    () =>
+      ai.models.generateContent({
+        model: modelUsed,
+        contents: params.prompt,
+        config: {
+          systemInstruction: params.systemInstruction,
+        },
+      }),
+    { operationName: 'godx_llm_hosted_generate' }
+  );
 
   const text = (response.text ?? '').trim();
   if (!text) {
     throw new Error('Upstream Gemini provider returned an empty response.');
   }
-  return { text, modelUsed: HOSTED_DEV_GEMINI_MODEL };
+  return { text, modelUsed };
 }
 
 function formatUpstreamError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err);
+  const model = resolveGeminiModel({ fallbackModel: HOSTED_DEV_GEMINI_MODEL });
+  const raw = redactSensitiveTokens(err instanceof Error ? err.message : String(err));
   if (raw.includes('GEMINI_API_KEY is not configured')) {
     return { status: 503, message: raw };
   }
@@ -147,7 +142,7 @@ function formatUpstreamError(err: unknown): { status: number; message: string } 
       message: 'Free-tier Gemini quota/rate limit reached. Wait briefly before retrying.',
     };
   }
-  return { status: 502, message: raw || 'Unexpected upstream model runtime error.' };
+  return { status: 502, message: formatSafeGeminiError(err, model) };
 }
 
 export function createGodxLlmRouter(options: GodxLlmRouterOptions): Router {

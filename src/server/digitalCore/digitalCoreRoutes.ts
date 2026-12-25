@@ -415,28 +415,59 @@ export function createDigitalCoreRouter(options: DigitalCoreRouterOptions): Rout
     }
   );
 
-  // Device heartbeat authenticated strictly by device credential (constant-time SHA-256)
-  router.post('/devices/:deviceId/heartbeat', async (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!token) {
-      res.status(401).json({ error: 'Device Bearer credential is required.' });
-      return;
+  // Device heartbeat authenticated strictly by device credential (constant-time SHA-256) with per-device rate limit
+  router.post(
+    '/devices/:deviceId/heartbeat',
+    async (req: Request, res: Response, next) => {
+      const safeDeviceId = String(req.params.deviceId || '').trim().slice(0, 80);
+      const principalId = safeDeviceId
+        ? `device:${safeDeviceId}`
+        : `ip:${req.ip || 'unknown'}`;
+      try {
+        const rate = await consumeRateLimit({
+          principalId,
+          operation: 'digital_core_device_heartbeat',
+          maxRequests: 60,
+          windowMs: 60_000,
+        });
+        res.setHeader('X-RateLimit-Limit', String(rate.limit));
+        res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
+        if (!rate.allowed) {
+          res.setHeader('Retry-After', String(rate.retryAfterSec));
+          res.status(429).json({
+            error: `Rate limit exceeded for device heartbeat (${rate.limit} req/60s). Retry in ${rate.retryAfterSec}s.`,
+          });
+          return;
+        }
+        next();
+      } catch {
+        res.status(503).json({
+          error: 'Rate-limiting security state store is temporarily unavailable. Request rejected fail-closed.',
+        });
+      }
+    },
+    async (req: Request, res: Response) => {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token) {
+        res.status(401).json({ error: 'Device Bearer credential is required.' });
+        return;
+      }
+      const result = await verifyDeviceCredentialAndTouch({
+        deviceId: String(req.params.deviceId || '').trim(),
+        plainCredential: token,
+        certificateRef:
+          typeof req.headers['x-god-device-cert'] === 'string'
+            ? req.headers['x-god-device-cert']
+            : undefined,
+      });
+      if (!result.verified) {
+        res.status(401).json({ error: result.reason });
+        return;
+      }
+      res.json({ ok: true, device: result.device });
     }
-    const result = await verifyDeviceCredentialAndTouch({
-      deviceId: String(req.params.deviceId || '').trim(),
-      plainCredential: token,
-      certificateRef:
-        typeof req.headers['x-god-device-cert'] === 'string'
-          ? req.headers['x-god-device-cert']
-          : undefined,
-    });
-    if (!result.verified) {
-      res.status(401).json({ error: result.reason });
-      return;
-    }
-    res.json({ ok: true, device: result.device });
-  });
+  );
 
   router.post(
     '/devices/:deviceId/revoke',

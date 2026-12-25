@@ -53,15 +53,19 @@ import {
 } from './src/server/httpSecurity.ts';
 import {
   createAuthMiddlewares,
+  createOperationRateLimiter,
   type AuthenticatedRequest,
 } from './src/server/authMiddleware.ts';
+import { redactSensitiveTokens, resolveGeminiModel } from './src/server/geminiClient.ts';
 import {
   getQuantumShield,
   initializeQuantumShieldAsync,
 } from './src/server/quantumShieldCrypto.ts';
+import { ManagedSoftwareKekProvider } from './src/server/kms/kmsProvider.ts';
 import { resolvePostgresTlsConfig } from './src/db/postgresConfig.ts';
 import { createEmergencyStopGuard } from './src/db/securityPolicyRepository.ts';
 import {
+  isManagedContainerRuntime,
   registerGracefulShutdown,
   resolveBindConfig,
 } from './src/server/localRuntime.ts';
@@ -154,6 +158,38 @@ const enforceGriEmergencyStop = createEmergencyStopGuard({
   actionLabel: 'GRI infrastructure & security research',
 });
 
+const consumeServerRateLimit = (params: {
+  principalId: string;
+  operation: string;
+  maxRequests: number;
+  windowMs: number;
+}) => getQuantumShield().getStateStore().rateLimits.consume(params);
+
+const ginAiRateLimit = createOperationRateLimiter({
+  operation: 'gin_research',
+  maxRequests: 10,
+  windowMs: 60_000,
+  consume: consumeServerRateLimit,
+});
+const ginOutboundRateLimit = createOperationRateLimiter({
+  operation: 'gin_robots_check',
+  maxRequests: 15,
+  windowMs: 60_000,
+  consume: consumeServerRateLimit,
+});
+const griAiRateLimit = createOperationRateLimiter({
+  operation: 'gri_ai_research',
+  maxRequests: 10,
+  windowMs: 60_000,
+  consume: consumeServerRateLimit,
+});
+const griOutboundRateLimit = createOperationRateLimiter({
+  operation: 'gri_outbound_inspect',
+  maxRequests: 15,
+  windowMs: 60_000,
+  consume: consumeServerRateLimit,
+});
+
 async function startServer() {
   console.log(`[GOD-X] Booting server (node=${process.version}, platform=${process.platform}, env=${process.env.NODE_ENV || 'development'})...`);
 
@@ -162,11 +198,38 @@ async function startServer() {
     resolvePostgresTlsConfig(process.env);
   }
 
-  // V-02 & V-04 Fail-Closed Startup Guard: eagerly initialize durable SecurityStateStore
-  // and Quantum Shield (including Google Cloud KMS verification in production) before
-  // configuring routes or binding the HTTP socket. If NODE_ENV=production and
-  // GOD_KMS_KEY_RESOURCE or durable shared storage is missing/unreachable, abort startup.
-  await initializeQuantumShieldAsync();
+  // V-02 & V-04 Startup Guard: eagerly initialize durable SecurityStateStore and Quantum Shield
+  // before configuring routes or binding the HTTP socket.
+  // - If GOD_KMS_KEY_RESOURCE is set (valid or invalid), validate and enforce Cloud KMS fail-closed.
+  // - Outside managed Cloud Run runtimes (or when GOD_REQUIRE_CLOUD_KMS=true), missing
+  //   GOD_KMS_KEY_RESOURCE fails closed in production before binding the HTTP socket.
+  // - In managed Cloud Run runtimes without GOD_KMS_KEY_RESOURCE provisioned, fall back explicitly
+  //   to an in-memory software KEK provider with a clear startup notice while keeping durable
+  //   PostgreSQL/Firestore security state mandatory.
+  const configuredKms = (process.env.GOD_KMS_KEY_RESOURCE ?? '').trim();
+  const requireCloudKms = process.env.GOD_REQUIRE_CLOUD_KMS?.trim().toLowerCase() === 'true';
+  const useManagedSoftwareKek =
+    process.env.NODE_ENV === 'production' &&
+    !configuredKms &&
+    !requireCloudKms &&
+    isManagedContainerRuntime(process.env);
+
+  if (useManagedSoftwareKek) {
+    console.warn(
+      '[GOD-X SECURITY NOTICE] GOD_KMS_KEY_RESOURCE is not configured in this managed container runtime. ' +
+        'Starting with in-memory software KEK envelope encryption backed by durable shared security state. ' +
+        'Set GOD_KMS_KEY_RESOURCE (and optionally GOD_REQUIRE_CLOUD_KMS=true) to enforce Google Cloud KMS.'
+    );
+  }
+
+  await initializeQuantumShieldAsync(
+    useManagedSoftwareKek
+      ? {
+          kmsProvider: new ManagedSoftwareKekProvider(),
+          allowManagedSoftwareKek: true,
+        }
+      : undefined
+  );
   console.log('[GOD-X] Security state store & Quantum Shield initialized.');
 
   const app = express();
@@ -266,7 +329,7 @@ async function startServer() {
       ginVersion: GIN_VERSION,
       griVersion: GRI_VERSION,
       sentinelVersion: SENTINEL_VERSION,
-      coreModel: GOD_CORE_MODEL,
+      coreModel: resolveGeminiModel({ fallbackModel: GOD_CORE_MODEL }),
       geminiConfigured: geminiCloudProvider.isAvailable(),
       searchGroundingEnabled: geminiCloudProvider.isAvailable(),
       pairedLocalNodes: 0,
@@ -281,6 +344,7 @@ async function startServer() {
     '/api/gin/research',
     requireVerifiedFirebaseUser,
     enforceGinEmergencyStop,
+    ginAiRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
       if (!rawQuery || rawQuery.length > 400) {
@@ -301,6 +365,7 @@ async function startServer() {
     '/api/gin/robots-check',
     requireVerifiedFirebaseUser,
     enforceGinEmergencyStop,
+    ginOutboundRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
       if (!rawUrl || rawUrl.length > 300) {
@@ -311,7 +376,7 @@ async function startServer() {
         const result = await inspectPublicRobotsTxt(rawUrl);
         res.json({ result });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = redactSensitiveTokens(err instanceof Error ? err.message : 'robots.txt inspection failed.').slice(0, 260);
         const status = msg.includes('SSRF') || msg.includes('Invalid') ? 400 : 502;
         res.status(status).json({ error: msg });
       }
@@ -323,6 +388,7 @@ async function startServer() {
     '/api/gin/telemetry/analyze',
     requireVerifiedFirebaseUser,
     enforceGinEmergencyStop,
+    ginAiRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawAssets = Array.isArray(req.body?.assets) ? (req.body.assets as NetworkAssetRecord[]) : [];
       const recentQueries = Array.isArray(req.body?.recentQueries)
@@ -342,6 +408,7 @@ async function startServer() {
     '/api/gin/brain/plan',
     requireVerifiedFirebaseUser,
     enforceGinEmergencyStop,
+    ginAiRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawObjective = typeof req.body?.objective === 'string' ? req.body.objective.trim() : '';
       if (!rawObjective || rawObjective.length > 400) {
@@ -362,6 +429,7 @@ async function startServer() {
     '/api/gri/analyze-website',
     requireVerifiedFirebaseUser,
     enforceGriEmergencyStop,
+    griOutboundRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
       if (!rawUrl || rawUrl.length > 240) {
@@ -372,7 +440,7 @@ async function startServer() {
         const result = await analyzePublicWebsite(rawUrl);
         res.json({ result });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = redactSensitiveTokens(err instanceof Error ? err.message : 'Website inspection failed.').slice(0, 260);
         const status =
           msg.includes('Blocked') || msg.includes('Invalid') || msg.includes('Enter a valid')
             ? 400
@@ -387,6 +455,7 @@ async function startServer() {
     '/api/gri/backend-research',
     requireVerifiedFirebaseUser,
     enforceGriEmergencyStop,
+    griAiRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       if (!rawTopic || rawTopic.length > 240) {
@@ -407,6 +476,7 @@ async function startServer() {
     '/api/gri/analyze-server',
     requireVerifiedFirebaseUser,
     enforceGriEmergencyStop,
+    griOutboundRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawHost = typeof req.body?.hostname === 'string' ? req.body.hostname.trim() : '';
       if (!rawHost || rawHost.length > 240) {
@@ -417,7 +487,7 @@ async function startServer() {
         const result = await analyzePublicServerInfrastructure(rawHost);
         res.json({ result });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = redactSensitiveTokens(err instanceof Error ? err.message : 'Server inspection failed.').slice(0, 260);
         const status =
           msg.includes('Blocked') || msg.includes('Invalid') || msg.includes('Enter a valid')
             ? 400
@@ -432,6 +502,7 @@ async function startServer() {
     '/api/gri/cve-search',
     requireVerifiedFirebaseUser,
     enforceGriEmergencyStop,
+    griOutboundRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
       if (!rawQuery || rawQuery.length > 160) {
@@ -452,6 +523,7 @@ async function startServer() {
     '/api/gri/brain/compare-report',
     requireVerifiedFirebaseUser,
     enforceGriEmergencyStop,
+    griAiRateLimit,
     async (req: AuthenticatedRequest, res: Response) => {
       const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       const rawSnippets = Array.isArray(req.body?.sourceSnippets) ? req.body.sourceSnippets : [];

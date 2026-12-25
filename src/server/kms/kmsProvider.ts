@@ -279,3 +279,16 @@ export class DevelopmentKmsProvider implements KmsProvider {
     };
   }
 }
+
+/**
+ * Software KEK fallback provider intended strictly for managed Cloud Run container runtimes
+ * (such as AI Studio hosting) where Google Cloud KMS (`GOD_KMS_KEY_RESOURCE`) is not provisioned
+ * by the platform. Reports `isProductionSafe = false` and `mode = 'ephemeral_dev_kek'` so status
+ * endpoints accurately show `cloudKmsConfigured: false` and `kmsBackedRecovery: false`.
+ */
+export class ManagedSoftwareKekProvider extends DevelopmentKmsProvider {
+  constructor(options?: { masterSeedHex?: string }) {
+    super({ nodeEnv: 'development', masterSeedHex: options?.masterSeedHex });
+  }
+}
+

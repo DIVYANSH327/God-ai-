@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI, Type } from '@google/genai';
-import { GOD_CORE_MODEL } from '../shared/godCoreLogic.ts';
+import { Type } from '@google/genai';
+import {
+  formatSafeGeminiError,
+  getServerGeminiClient,
+  isGeminiConfigured,
+  redactSensitiveTokens,
+  resolveGeminiModel,
+  withGeminiTimeoutAndRetry,
+} from '../server/geminiClient.ts';
 import {
   parseGeminiLiveVisionResponse,
   type LiveCameraAnalysisResult,
@@ -9,17 +16,15 @@ import {
 
 /**
  * Resolves the configured server-side multimodal Gemini model.
- * Uses GOD_VISION_MODEL env override when set, otherwise falls back to GOD_CORE_MODEL ('gemini-4-hydrogen'),
- * which is already verified available in the existing GOD-X backend.
+ * Uses GOD_VISION_MODEL env override when set, otherwise GEMINI_MODEL,
+ * otherwise falls back to DEFAULT_GEMINI_MODEL ('gemini-4-hydrogen').
  */
 export function resolveConfiguredVisionModel(): string {
-  const envModel = process.env.GOD_VISION_MODEL?.trim();
-  return envModel && envModel.length > 0 ? envModel : GOD_CORE_MODEL;
+  return resolveGeminiModel({ overrideEnvVar: 'GOD_VISION_MODEL' });
 }
 
 export function isLiveGeminiVisionConfigured(): boolean {
-  const key = process.env.GEMINI_API_KEY;
-  return Boolean(key && key.trim().length > 0 && key !== 'MY_GEMINI_API_KEY');
+  return isGeminiConfigured();
 }
 
 export interface LiveVisionClientLike {
@@ -33,8 +38,6 @@ export interface LiveVisionClientLike {
   }): Promise<string>;
 }
 
-let cachedVisionAiClient: GoogleGenAI | null = null;
-
 function getDefaultServerVisionClient(): LiveVisionClientLike {
   return {
     async generateVisionJson({
@@ -45,22 +48,7 @@ function getDefaultServerVisionClient(): LiveVisionClientLike {
       prompt,
       requestBoundingBoxes,
     }) {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-        throw new Error(
-          'GEMINI_API_KEY is not configured on the server. Add your Gemini API key in Settings > Secrets.'
-        );
-      }
-      if (!cachedVisionAiClient) {
-        cachedVisionAiClient = new GoogleGenAI({
-          apiKey,
-          httpOptions: {
-            headers: {
-              'User-Agent': 'aistudio-build',
-            },
-          },
-        });
-      }
+      const ai = getServerGeminiClient();
 
       const objectProperties: Record<string, unknown> = {
         label: {
@@ -87,88 +75,92 @@ function getDefaultServerVisionClient(): LiveVisionClientLike {
         };
       }
 
-      const response = await cachedVisionAiClient.models.generateContent({
-        model,
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      const response = await withGeminiTimeoutAndRetry(
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: [
               {
-                inlineData: {
-                  mimeType,
-                  data: base64Data,
-                },
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType,
+                      data: base64Data,
+                    },
+                  },
+                  { text: prompt },
+                ],
               },
-              { text: prompt },
             ],
-          },
-        ],
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              answer: {
-                type: Type.STRING,
-                description: 'Direct, factual answer to the user question based solely on the image.',
-              },
-              sceneDescription: {
-                type: Type.STRING,
-                description: 'Concise objective description of the visible scene.',
-              },
-              environmentType: {
-                type: Type.STRING,
-                description:
-                  'Observed environment (e.g., warehouse, robotics lab, desk, office, room, outdoor).',
-              },
-              totalVisibleObjectCount: {
-                type: Type.INTEGER,
-                description: 'Total count of distinct foreground/notable visible objects.',
-              },
-              objects: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: objectProperties,
-                  required: ['label', 'count', 'positionDescription'],
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  answer: {
+                    type: Type.STRING,
+                    description: 'Direct, factual answer to the user question based solely on the image.',
+                  },
+                  sceneDescription: {
+                    type: Type.STRING,
+                    description: 'Concise objective description of the visible scene.',
+                  },
+                  environmentType: {
+                    type: Type.STRING,
+                    description:
+                      'Observed environment (e.g., warehouse, robotics lab, desk, office, room, outdoor).',
+                  },
+                  totalVisibleObjectCount: {
+                    type: Type.INTEGER,
+                    description: 'Total count of distinct foreground/notable visible objects.',
+                  },
+                  objects: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: objectProperties,
+                      required: ['label', 'count', 'positionDescription'],
+                    },
+                  },
+                  spatialRelationships: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: 'Clear observed spatial relationships (left/right, in front of, above, nearest).',
+                  },
+                  obstacles: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: 'Visible physical obstacles or path blockages, if any; empty array if none.',
+                  },
+                  safetyHazards: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: 'Visible potential safety hazards, if any; empty array if none.',
+                  },
+                  robotsAndMachinery: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: 'Visible robots, industrial equipment, or machinery; empty array if none.',
+                  },
                 },
-              },
-              spatialRelationships: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Clear observed spatial relationships (left/right, in front of, above, nearest).',
-              },
-              obstacles: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Visible physical obstacles or path blockages, if any; empty array if none.',
-              },
-              safetyHazards: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Visible potential safety hazards, if any; empty array if none.',
-              },
-              robotsAndMachinery: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Visible robots, industrial equipment, or machinery; empty array if none.',
+                required: [
+                  'answer',
+                  'sceneDescription',
+                  'environmentType',
+                  'totalVisibleObjectCount',
+                  'objects',
+                  'spatialRelationships',
+                  'obstacles',
+                  'safetyHazards',
+                  'robotsAndMachinery',
+                ],
               },
             },
-            required: [
-              'answer',
-              'sceneDescription',
-              'environmentType',
-              'totalVisibleObjectCount',
-              'objects',
-              'spatialRelationships',
-              'obstacles',
-              'safetyHazards',
-              'robotsAndMachinery',
-            ],
-          },
-        },
-      });
+          }),
+        { operationName: 'live_camera_vision' }
+      );
 
       return (response.text ?? '').trim();
     },
@@ -179,7 +171,7 @@ export function formatLiveVisionUpstreamError(err: unknown, modelName: string): 
   statusCode: number;
   message: string;
 } {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = redactSensitiveTokens(err instanceof Error ? err.message : String(err));
   if (raw.includes('GEMINI_API_KEY is not configured')) {
     return {
       statusCode: 503,
@@ -207,7 +199,7 @@ export function formatLiveVisionUpstreamError(err: unknown, modelName: string): 
   }
   return {
     statusCode: 502,
-    message: raw || 'Failed to analyze captured image with Gemini Vision.',
+    message: formatSafeGeminiError(err, modelName),
   };
 }
 
