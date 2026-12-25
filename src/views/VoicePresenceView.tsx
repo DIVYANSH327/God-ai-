@@ -193,7 +193,9 @@ export const VoicePresenceView: React.FC = () => {
     setStatusChecking(true);
     const controller = new AbortController();
     try {
-      const caps = await adapter.getStatus(controller.signal);
+      const idToken = firebaseUser ? await firebaseUser.getIdToken() : null;
+      if (!idToken) throw new Error('Sign in to view voice service capabilities.');
+      const caps = await adapter.getStatus(controller.signal, idToken);
       setCapabilities(caps);
     } catch {
       setCapabilities({
@@ -212,7 +214,7 @@ export const VoicePresenceView: React.FC = () => {
     } finally {
       setStatusChecking(false);
     }
-  }, [adapter]);
+  }, [adapter, firebaseUser]);
 
   useEffect(() => {
     void refreshCapabilities();
