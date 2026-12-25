@@ -18,7 +18,7 @@ If a real server credential was ever committed to a public repository, rotate/re
 
 The `apiKey` in `firebase-applet-config.json` is a Firebase web-app configuration key. Firebase documents these keys as public identifiers, not authorization secrets. The browser needs this configuration to initialize Firebase.
 
-Protect Firebase data with Firebase Security Rules and App Check. In Google Cloud Console, confirm that this Firebase-provisioned key is restricted to Firebase-related APIs only. Do not add the Generative Language API / Gemini Developer API to a publicly accessible Firebase key. Use a separate server-side Gemini API key stored in Secret Manager.
+Protect Firebase data with Firebase Security Rules and App Check. In Google Cloud Console, confirm that this Firebase-provisioned key is restricted to Firebase-related APIs only. Do not add the Generative Language API / Gemini Developer API to a publicly accessible Firebase key. Use a separate server-side Gemini API key stored in Secret Manager. App Check client-token integration and server-side verification are not implemented in this branch yet; treat App Check enforcement as pending until both sides are integrated and monitored.
 
 ## API endpoint visibility
 
