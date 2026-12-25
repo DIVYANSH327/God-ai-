@@ -58,17 +58,24 @@ export const QuantumShieldView: React.FC = () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const healthResp = await fetch('/api/quantum-shield/health');
+      if (!firebaseUser) {
+        setPublicHealth(null);
+        setSnapshot(null);
+        setAdminTelemetryRestricted(true);
+        return;
+      }
+      const idToken = await firebaseUser.getIdToken();
+      const authHeaders = { Authorization: `Bearer ${idToken}` };
+      const healthResp = await fetch('/api/quantum-shield/health', { headers: authHeaders });
       const healthData = (await healthResp.json()) as QuantumShieldPublicHealth;
       if (!healthResp.ok) {
         throw new Error(`Quantum Shield health check failed (HTTP ${healthResp.status}).`);
       }
       setPublicHealth(healthData);
 
-      if (firebaseUser) {
-        const idToken = await firebaseUser.getIdToken();
+      {
         const statusResp = await fetch('/api/quantum-shield/status', {
-          headers: { Authorization: `Bearer ${idToken}` },
+          headers: authHeaders,
         });
         if (statusResp.ok) {
           const data = (await statusResp.json()) as QuantumShieldStatusSnapshot;
