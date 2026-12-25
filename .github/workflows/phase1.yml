@@ -1,0 +1,35 @@
+name: Phase 1 regression
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '55432'
+      SQL_DB_NAME: godx_test
+      SQL_USER: godx_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - run: npm install -g bun@1.5.0 && bun install --frozen-lockfile
+      - name: Start disposable PostgreSQL
+        run: |
+          export POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "SQL_PASSWORD=$POSTGRES_PASSWORD" >> "$GITHUB_ENV"
+          docker run -d --name godx-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD -e POSTGRES_USER=godx_test -e POSTGRES_DB=godx_test postgres:16.16
+          timeout 60 bash -c 'until docker exec godx-pg pg_isready -h 127.0.0.1 -U godx_test; do sleep 1; done'
+      - run: NODE_ENV=test node scripts/init-test-db.mjs
+      - run: NODE_ENV=test npm test
+      - run: npm run test:python
+      - run: npm run lint
+      - run: npm run build
+      - if: always()
+        run: docker rm -f godx-pg

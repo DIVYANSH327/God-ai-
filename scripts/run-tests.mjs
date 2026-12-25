@@ -24,23 +24,6 @@ function collectTestFiles(dir, results = []) {
   return results;
 }
 
-function resolveTsxCliPath() {
-  const tsxPkgPath = path.join(projectRoot, 'node_modules', 'tsx', 'package.json');
-  if (!fs.existsSync(tsxPkgPath)) {
-    return null;
-  }
-  const pkg = JSON.parse(fs.readFileSync(tsxPkgPath, 'utf8'));
-  const binRelative =
-    typeof pkg.bin === 'string'
-      ? pkg.bin
-      : pkg.bin && typeof pkg.bin.tsx === 'string'
-        ? pkg.bin.tsx
-        : null;
-  if (!binRelative) return null;
-  const resolved = path.resolve(path.dirname(tsxPkgPath), binRelative);
-  return fs.existsSync(resolved) ? resolved : null;
-}
-
 const extraArgs = process.argv.slice(2);
 const testFiles =
   extraArgs.length > 0
@@ -52,15 +35,7 @@ if (testFiles.length === 0) {
   process.exit(1);
 }
 
-const tsxCli = resolveTsxCliPath();
-if (!tsxCli) {
-  console.error(
-    '[test] Local tsx dependency not found in node_modules. Run `npm install` before running tests.'
-  );
-  process.exit(1);
-}
-
-const result = spawnSync(process.execPath, [tsxCli, '--test', ...testFiles], {
+const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=2', ...testFiles], {
   cwd: projectRoot,
   stdio: 'inherit',
   env: process.env,
