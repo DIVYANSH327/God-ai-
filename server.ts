@@ -39,6 +39,7 @@ import { createVoiceRouter } from './src/server/voiceRoutes.ts';
 import { createMultiAgentRouter } from './src/server/multiAgentRoutes.ts';
 import { createQuantumShieldRouter } from './src/server/quantumShieldRoutes.ts';
 import { createVisionBenchRouter } from './src/server/visionBenchRoutes.ts';
+import { createVisionLearnRouter } from './src/server/visionLearnRoutes.ts';
 import { createGodxLlmRouter } from './src/server/godxLlmRoutes.ts';
 import { createEmergencyStopRouter } from './src/server/emergencyStopRoutes.ts';
 import { createDigitalCoreRouter } from './src/server/digitalCore/digitalCoreRoutes.ts';
@@ -190,6 +191,10 @@ async function startServer() {
   app.use(
     '/api/visionbench',
     createVisionBenchRouter({ requireVerifiedUser: requireVerifiedFirebaseUser })
+  );
+  app.use(
+    '/api/visionlearn',
+    createVisionLearnRouter({ requireVerifiedUser: requireVerifiedFirebaseUser })
   );
 
   app.use(express.json({ limit: '512kb' }));
