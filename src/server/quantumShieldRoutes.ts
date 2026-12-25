@@ -13,8 +13,8 @@ export function createQuantumShieldRouter(
 ): express.Router {
   const router = express.Router();
 
-  // Minimal public liveness/health endpoint (zero audit logs, emails, agent identities, or KMS resource paths)
-  router.get('/health', (_req: Request, res: Response) => {
+  // Quantum Shield configuration metadata is restricted to verified operators.
+  router.get('/health', requireVerifiedFirebaseUser, (_req: Request, res: Response) => {
     try {
       const shield = getQuantumShield();
       res.json(shield.getPublicHealthStatus());
