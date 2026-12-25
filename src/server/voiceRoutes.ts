@@ -201,8 +201,8 @@ export function createVoiceRouter(
   router.use('/transcribe', express.json({ limit: '4mb' }));
   router.use(express.json({ limit: '512kb' }));
 
-  // GET /api/voice/status — non-sensitive capability report
-  router.get('/status', (_req: Request, res: Response) => {
+  // Provider capabilities are restricted to verified operators; API credentials remain server-side.
+  router.get('/status', requireVerifiedFirebaseUser, (_req: Request, res: Response) => {
     const geminiConfigured = Boolean(
       process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
     );
