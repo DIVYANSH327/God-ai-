@@ -102,24 +102,36 @@ export const MyLlmView: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    fetch('/api/godx-llm/overview')
+    if (!firebaseUser) {
+      setBackendGeminiConfigured(false);
+      return () => {
+        mounted = false;
+      };
+    }
+
+    void firebaseUser
+      .getIdToken()
+      .then((idToken) =>
+        fetch('/api/godx-llm/overview', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+      )
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!mounted || !data || !Array.isArray(data.providers)) return;
         const gemini = data.providers.find(
           (p: { id: string; availableNow?: boolean }) => p.id === 'gemini_hosted_dev'
         );
-        if (gemini) {
-          setBackendGeminiConfigured(Boolean(gemini.availableNow));
-        }
+        if (gemini) setBackendGeminiConfigured(Boolean(gemini.availableNow));
       })
       .catch(() => {
-        // Keep local serverInfo fallback gracefully
+        // Keep local serverInfo fallback gracefully.
       });
+
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [firebaseUser]);
 
   const handleSelectBaseModel = useCallback((modelId: string) => {
     setSelectedBaseModelId(modelId);
