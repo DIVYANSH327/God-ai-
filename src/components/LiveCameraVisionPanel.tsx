@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -143,7 +144,7 @@ export const LiveCameraVisionPanel: React.FC = () => {
   // Load non-sensitive live camera backend capabilities
   useEffect(() => {
     let active = true;
-    fetch('/api/visionbench/live-camera/status')
+    apiFetch('/api/visionbench/live-camera/status')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (active && data) {
@@ -408,7 +409,7 @@ export const LiveCameraVisionPanel: React.FC = () => {
 
       try {
         const idToken = await firebaseUser.getIdToken();
-        const res = await fetch('/api/visionbench/live-camera/analyze', {
+        const res = await apiFetch('/api/visionbench/live-camera/analyze', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

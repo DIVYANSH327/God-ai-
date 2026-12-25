@@ -1,3 +1,4 @@
+import { apiFetch } from '../../shared/apiFetch';
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -581,7 +582,7 @@ export const EvaluationLabPanel: React.FC<EvaluationLabPanelProps> = ({
 
     setRunning(true);
     try {
-      const res = await fetch('/api/godx-llm/evaluate/run', {
+      const res = await apiFetch('/api/godx-llm/evaluate/run', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

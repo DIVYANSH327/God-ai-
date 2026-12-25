@@ -1,3 +1,4 @@
+import { apiFetch } from './apiFetch.ts';
 import {
   DEFAULT_GOD_VOICE,
   type GeminiVoiceName,
@@ -371,7 +372,10 @@ export class GeminiNeuralVoiceAdapter implements VoiceProviderAdapter {
   constructor(fetchImpl?: typeof fetch) {
     this.fetchImpl = fetchImpl
       ? (...args) => fetchImpl(...args)
-      : (...args) => globalThis.fetch(...args);
+      : (path, init) => {
+          if (typeof path !== 'string') throw Error('Expected a voice API path');
+          return apiFetch(path, init);
+        };
   }
 
   async getStatus(signal?: AbortSignal): Promise<VoiceProviderCapabilities> {

@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import {useEffect,useRef,useState} from 'react';
 import {ArrowUpRight, ArrowUp, ArrowRight, Box, CircuitBoard, Code2, Orbit as Planet, RefreshCw, Square, Workflow, X} from 'lucide-react';
 import {useGodWorkspace} from '../context/GodWorkspaceContext';
@@ -57,11 +58,11 @@ export function Studio(){
     const signal=AbortSignal.any([controller.signal, AbortSignal.timeout(18000)]);
     setInstalled([]); report('Checking API');
     (async()=>{
-      const response=await fetch('/api/health',{signal,cache:'no-store'});
+      const response=await apiFetch('/api/health',{signal,cache:'no-store'});
       if(!response.ok || !(await response.json()).ok) throw Error();
       if(!user || stopped){report(stopped?'Stop active':'Sign in to check models');return}
       const token=await user.getIdToken();
-      const res=await fetch('/api/studio/models',{method:'POST',headers:{Authorization:'Bearer '+token},signal});
+      const res=await apiFetch('/api/studio/models',{method:'POST',headers:{Authorization:'Bearer '+token},signal});
       if(!res.ok) { report('Model check failed · '+res.status);return; }
       const data=await res.json();
       if(!Array.isArray(data.installed)) throw Error();
@@ -80,7 +81,7 @@ export function Studio(){
     request.current=controller;
     wait(true);fail('');save(undefined);
     try{
-      const response=await fetch('/api/studio/run',{method:'POST',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(95000)]),
+      const response=await apiFetch('/api/studio/run',{method:'POST',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(95000)]),
         headers:{Authorization:'Bearer '+await user.getIdToken(),'Content-Type':'application/json'},
         body:JSON.stringify({model,prompt})});
       if(!response.ok)throw Error(response.status===429?'Runtime busy or quota reached. Try later.':'Request stopped or unavailable · '+response.status);

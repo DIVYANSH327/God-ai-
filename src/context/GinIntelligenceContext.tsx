@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, {
   createContext,
   useCallback,
@@ -1007,7 +1008,7 @@ export function GinIntelligenceProvider({ children }: { children: React.ReactNod
       setIsResearching(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gin/research', {
+        const resp = await apiFetch('/api/gin/research', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1125,7 +1126,7 @@ export function GinIntelligenceProvider({ children }: { children: React.ReactNod
       setIsCheckingRobots(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gin/robots-check', {
+        const resp = await apiFetch('/api/gin/robots-check', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1407,7 +1408,7 @@ export function GinIntelligenceProvider({ children }: { children: React.ReactNod
     setIsAnalyzingBehaviour(true);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/gin/telemetry/analyze', {
+      const resp = await apiFetch('/api/gin/telemetry/analyze', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1502,7 +1503,7 @@ export function GinIntelligenceProvider({ children }: { children: React.ReactNod
       setIsPlanningBrain(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gin/brain/plan', {
+        const resp = await apiFetch('/api/gin/brain/plan', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

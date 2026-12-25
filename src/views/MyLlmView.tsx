@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
@@ -102,7 +103,7 @@ export const MyLlmView: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    fetch('/api/godx-llm/overview')
+    apiFetch('/api/godx-llm/overview')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!mounted || !data || !Array.isArray(data.providers)) return;

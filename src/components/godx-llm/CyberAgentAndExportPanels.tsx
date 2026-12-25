@@ -1,3 +1,4 @@
+import { apiFetch } from '../../shared/apiFetch';
 import React, { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -120,7 +121,7 @@ export const CyberAgentPanel: React.FC<CyberAgentPanelProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/godx-llm/cyber-agent', {
+      const res = await apiFetch('/api/godx-llm/cyber-agent', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

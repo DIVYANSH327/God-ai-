@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, {
   createContext,
   useCallback,
@@ -987,7 +988,7 @@ export const MultiAgentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             defaultTimeoutMs: a.timeoutMs,
           }));
 
-        const resp = await fetch('/api/agents/missions/execute', {
+        const resp = await apiFetch('/api/agents/missions/execute', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1161,7 +1162,7 @@ export const MultiAgentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch(`/api/agents/missions/${encodeURIComponent(missionId)}/control`, {
+        const resp = await apiFetch(`/api/agents/missions/${encodeURIComponent(missionId)}/control`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1569,7 +1570,7 @@ export const MultiAgentProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (firebaseUser) {
         try {
           const idToken = await firebaseUser.getIdToken();
-          const resp = await fetch(`/api/agents/connectors/${connectorId}/health`, {
+          const resp = await apiFetch(`/api/agents/connectors/${connectorId}/health`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

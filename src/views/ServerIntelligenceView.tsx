@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
@@ -123,7 +124,7 @@ export const ServerIntelligenceView: React.FC = () => {
         throw new Error('Sign in with Google to access authenticated Server Intelligence APIs.');
       }
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         ...init,
         headers: {
           'Content-Type': 'application/json',
@@ -143,7 +144,7 @@ export const ServerIntelligenceView: React.FC = () => {
   // Always check real public /api/health so even Preview Mode displays honest live server health
   const refreshLocalPublicHealth = useCallback(async () => {
     try {
-      const res = await fetch('/api/health');
+      const res = await apiFetch('/api/health');
       if (res.ok) {
         const json = (await res.json()) as {
           ok: boolean;

@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -293,7 +294,7 @@ export const AutonomousDiscoveryView: React.FC = () => {
     setRunningPublic(true);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/discovery/public', {
+      const resp = await apiFetch('/api/discovery/public', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -344,7 +345,7 @@ export const AutonomousDiscoveryView: React.FC = () => {
     setRunningGcp(true);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/discovery/gcp', {
+      const resp = await apiFetch('/api/discovery/gcp', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -391,7 +392,7 @@ export const AutonomousDiscoveryView: React.FC = () => {
     setRunningPrioritize(true);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/discovery/prioritize', {
+      const resp = await apiFetch('/api/discovery/prioritize', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -452,7 +453,7 @@ export const AutonomousDiscoveryView: React.FC = () => {
     setFeedback(null);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch('/api/discovery/enroll-prepare', {
+      const resp = await apiFetch('/api/discovery/enroll-prepare', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

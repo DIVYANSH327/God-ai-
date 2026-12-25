@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -58,7 +59,7 @@ export const QuantumShieldView: React.FC = () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const healthResp = await fetch('/api/quantum-shield/health');
+      const healthResp = await apiFetch('/api/quantum-shield/health');
       const healthData = (await healthResp.json()) as QuantumShieldPublicHealth;
       if (!healthResp.ok) {
         throw new Error(`Quantum Shield health check failed (HTTP ${healthResp.status}).`);
@@ -67,7 +68,7 @@ export const QuantumShieldView: React.FC = () => {
 
       if (firebaseUser) {
         const idToken = await firebaseUser.getIdToken();
-        const statusResp = await fetch('/api/quantum-shield/status', {
+        const statusResp = await apiFetch('/api/quantum-shield/status', {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (statusResp.ok) {
@@ -116,7 +117,7 @@ export const QuantumShieldView: React.FC = () => {
     setStatusBanner(null);
     try {
       const idToken = await firebaseUser.getIdToken();
-      const resp = await fetch(path, {
+      const resp = await apiFetch(path, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

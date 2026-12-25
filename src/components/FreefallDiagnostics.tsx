@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import { useState } from 'react';
 import type { User } from 'firebase/auth';
 import { extractTimings, maxBytes, type TraceReport } from '../shared/freefallTrace';
@@ -14,7 +15,7 @@ export function FreefallDiagnostics({ user }: { user: User }) {
     try {
       if (file.size > maxBytes) throw Error();
       const samples = extractTimings(new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()));
-      const response = await fetch('/api/agents/freefall/diagnostics', {
+      const response = await apiFetch('/api/agents/freefall/diagnostics', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await user.getIdToken()}` },
         body: JSON.stringify({ samples }),

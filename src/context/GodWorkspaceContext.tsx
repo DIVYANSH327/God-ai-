@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, {
   createContext,
   useCallback,
@@ -430,7 +431,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   // Fetch non-sensitive backend system info
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/system/info')
+    apiFetch('/api/system/info')
       .then((res) => (res.ok ? res.json() : null))
       .then((data: SystemServerInfo | null) => {
         if (!cancelled && data) {
@@ -574,7 +575,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
     void firebaseUser
       .getIdToken()
       .then((idToken) =>
-        fetch('/api/system/emergency-stop', {
+        apiFetch('/api/system/emergency-stop', {
           headers: { Authorization: `Bearer ${idToken}` },
         })
       )
@@ -1084,7 +1085,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
         try {
           const idToken = await firebaseUser.getIdToken();
           const visionPayload = buildInlineVisionRequestPayload(attachment, prompt);
-          const res = await fetch('/api/visionbench/live-camera/analyze', {
+          const res = await apiFetch('/api/visionbench/live-camera/analyze', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -1205,7 +1206,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
           content: m.content,
         }));
 
-        const response = await fetch('/api/god-core/chat', {
+        const response = await apiFetch('/api/god-core/chat', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1587,7 +1588,7 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
       try {
         // Authoritatively persist Emergency Stop policy on the server (PostgreSQL) first
         const idToken = await firebaseUser.getIdToken();
-        const policyResp = await fetch('/api/system/emergency-stop', {
+        const policyResp = await apiFetch('/api/system/emergency-stop', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',

@@ -8,6 +8,7 @@
     "godx": "./bin/godx.mjs"
   },
   "scripts": {
+    "check:api": "node --import tsx scripts/check-api.ts",
     "models:pull": "node scripts/pull-model.mjs",
     "models:check": "node --import tsx scripts/model-check.ts",
     "godx": "node bin/godx.mjs",

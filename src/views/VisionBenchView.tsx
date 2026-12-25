@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -117,7 +118,7 @@ const AuthenticatedSceneImage: React.FC<{
       const token = await getIdToken();
       if (!active || !token) return;
       try {
-        const res = await fetch(url, {
+        const res = await apiFetch(url, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!active || !res.ok) return;
@@ -202,7 +203,7 @@ export const VisionBenchView: React.FC = () => {
     setLoadingInit(true);
     setErrorBanner(null);
     try {
-      const statusRes = await fetch('/api/visionbench/status');
+      const statusRes = await apiFetch('/api/visionbench/status');
       if (!statusRes.ok) {
         throw new Error('Failed to initialize VisionBench API.');
       }
@@ -216,7 +217,7 @@ export const VisionBenchView: React.FC = () => {
 
       const token = await getIdToken();
       if (token) {
-        const genRes = await fetch('/api/visionbench/generate', {
+        const genRes = await apiFetch('/api/visionbench/generate', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -253,7 +254,7 @@ export const VisionBenchView: React.FC = () => {
     setErrorBanner(null);
     try {
       const headers = await requireAuthHeaders();
-      const res = await fetch('/api/visionbench/generate', {
+      const res = await apiFetch('/api/visionbench/generate', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -282,7 +283,7 @@ export const VisionBenchView: React.FC = () => {
     const chosenAdapter = overrideAdapterId ?? selectedAdapterId;
     try {
       const headers = await requireAuthHeaders();
-      const res = await fetch('/api/visionbench/evaluate', {
+      const res = await apiFetch('/api/visionbench/evaluate', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -302,7 +303,7 @@ export const VisionBenchView: React.FC = () => {
       setDataset(data.dataset);
       setEvaluation(data.evaluation);
 
-      const statusRes = await fetch('/api/visionbench/status');
+      const statusRes = await apiFetch('/api/visionbench/status');
       if (statusRes.ok) {
         const statusData = await statusRes.json();
         setHistory(statusData.experimentHistory ?? []);
@@ -319,7 +320,7 @@ export const VisionBenchView: React.FC = () => {
     setErrorBanner(null);
     try {
       const headers = await requireAuthHeaders();
-      const res = await fetch('/api/visionbench/demo', {
+      const res = await apiFetch('/api/visionbench/demo', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -338,7 +339,7 @@ export const VisionBenchView: React.FC = () => {
       if (data.dataset?.scenes?.[0]) {
         setSelectedSceneId(data.dataset.scenes[0].sceneId);
       }
-      const statusRes = await fetch('/api/visionbench/status');
+      const statusRes = await apiFetch('/api/visionbench/status');
       if (statusRes.ok) {
         const statusData = await statusRes.json();
         setHistory(statusData.experimentHistory ?? []);
@@ -357,7 +358,7 @@ export const VisionBenchView: React.FC = () => {
     setErrorBanner(null);
     try {
       const headers = await requireAuthHeaders();
-      const res = await fetch('/api/visionbench/export', {
+      const res = await apiFetch('/api/visionbench/export', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -404,7 +405,7 @@ export const VisionBenchView: React.FC = () => {
       if (!token) {
         throw new Error('Sign in with Google to download rendered VisionBench PNG scenes.');
       }
-      const res = await fetch(buildSceneImageUrl(scene), {
+      const res = await apiFetch(buildSceneImageUrl(scene), {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {

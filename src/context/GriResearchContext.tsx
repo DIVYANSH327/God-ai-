@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, {
   createContext,
   useCallback,
@@ -551,7 +552,7 @@ export function GriResearchProvider({ children }: { children: React.ReactNode })
       setIsAnalyzingWebsite(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gri/analyze-website', {
+        const resp = await apiFetch('/api/gri/analyze-website', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -635,7 +636,7 @@ export function GriResearchProvider({ children }: { children: React.ReactNode })
       setIsResearchingBackend(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gri/backend-research', {
+        const resp = await apiFetch('/api/gri/backend-research', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -723,7 +724,7 @@ export function GriResearchProvider({ children }: { children: React.ReactNode })
       setIsAnalyzingServer(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gri/analyze-server', {
+        const resp = await apiFetch('/api/gri/analyze-server', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -839,7 +840,7 @@ export function GriResearchProvider({ children }: { children: React.ReactNode })
       setIsSearchingCves(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gri/cve-search', {
+        const resp = await apiFetch('/api/gri/cve-search', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1196,7 +1197,7 @@ export function GriResearchProvider({ children }: { children: React.ReactNode })
       setIsComparingSources(true);
       try {
         const idToken = await firebaseUser.getIdToken();
-        const resp = await fetch('/api/gri/brain/compare-report', {
+        const resp = await apiFetch('/api/gri/brain/compare-report', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

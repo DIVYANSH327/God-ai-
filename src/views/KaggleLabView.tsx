@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -113,14 +114,14 @@ export const KaggleLabView: React.FC = () => {
     setLoadingHealth(true);
     setHealthError(null);
     try {
-      const resp = await fetch('/api/integrations/kaggle/health');
+      const resp = await apiFetch('/api/integrations/kaggle/health');
       const data = (await resp.json()) as KaggleHealthResponse;
       if (!resp.ok) throw new Error(`Health check failed (HTTP ${resp.status}).`);
       setHealth(data);
 
       if (firebaseUser) {
         const idToken = await firebaseUser.getIdToken();
-        const stagedResp = await fetch('/api/integrations/kaggle/staged', {
+        const stagedResp = await apiFetch('/api/integrations/kaggle/staged', {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (stagedResp.ok) {
@@ -295,7 +296,7 @@ export const KaggleLabView: React.FC = () => {
       }
       if (firebaseUser) {
         const idToken = await firebaseUser.getIdToken();
-        await fetch(`/api/integrations/kaggle/staged/${encodeURIComponent(staged.runId)}/ack`, {
+        await apiFetch(`/api/integrations/kaggle/staged/${encodeURIComponent(staged.runId)}/ack`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${idToken}` },
         });

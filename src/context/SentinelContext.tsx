@@ -1,3 +1,4 @@
+import { apiFetch } from '../shared/apiFetch';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   Timestamp,
@@ -693,7 +694,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setErrorMessage(null);
     try {
       const headers = await getAuthHeaders();
-      const res = await fetch('/api/sentinel/overview', { headers });
+      const res = await apiFetch('/api/sentinel/overview', { headers });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Unable to load Sentinel fleet overview.');
@@ -841,7 +842,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch('/api/sentinel/tokens', {
+        const res = await apiFetch('/api/sentinel/tokens', {
           method: 'POST',
           headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify(input),
@@ -890,7 +891,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch(`/api/sentinel/tokens/${encodeURIComponent(tokenId)}/revoke`, {
+        const res = await apiFetch(`/api/sentinel/tokens/${encodeURIComponent(tokenId)}/revoke`, {
           method: 'POST',
           headers,
         });
@@ -934,7 +935,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch(`/api/sentinel/agents/${encodeURIComponent(agentId)}/revoke`, {
+        const res = await apiFetch(`/api/sentinel/agents/${encodeURIComponent(agentId)}/revoke`, {
           method: 'POST',
           headers,
         });
@@ -988,7 +989,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch(`/api/sentinel/agents/${encodeURIComponent(agentId)}/policy`, {
+        const res = await apiFetch(`/api/sentinel/agents/${encodeURIComponent(agentId)}/policy`, {
           method: 'PATCH',
           headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify(updates),
@@ -1032,7 +1033,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const headers = await getAuthHeaders();
-      const res = await fetch('/api/sentinel/correlate', {
+      const res = await apiFetch('/api/sentinel/correlate', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ emergencyStop: profile.emergencyStop }),
@@ -1118,7 +1119,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch('/api/sentinel/investigate', {
+        const res = await apiFetch('/api/sentinel/investigate', {
           method: 'POST',
           headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1317,7 +1318,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const headers = await getAuthHeaders();
-      const res = await fetch('/api/sentinel/milestone-drill', {
+      const res = await apiFetch('/api/sentinel/milestone-drill', {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1391,7 +1392,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch('/api/sentinel/approvals', {
+        const res = await apiFetch('/api/sentinel/approvals', {
           method: 'POST',
           headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...input, emergencyStop: profile.emergencyStop }),
@@ -1459,7 +1460,7 @@ export const SentinelProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         const headers = await getAuthHeaders();
-        const res = await fetch(`/api/sentinel/approvals/${encodeURIComponent(actionId)}/decision`, {
+        const res = await apiFetch(`/api/sentinel/approvals/${encodeURIComponent(actionId)}/decision`, {
           method: 'POST',
           headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify({
