@@ -140,23 +140,26 @@ export const LiveCameraVisionPanel: React.FC = () => {
   );
   const [inspectedHistoryId, setInspectedHistoryId] = useState<string | null>(null);
 
-  // Load non-sensitive live camera backend capabilities
+  // Load live camera capabilities only for a verified Firebase session.
   useEffect(() => {
     let active = true;
-    fetch('/api/visionbench/live-camera/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data) {
-          setBackendStatus(data as LiveCameraBackendStatus);
-        }
-      })
-      .catch(() => {
-        // Non-fatal; error surfaces cleanly if user attempts analysis
-      });
+    void (async () => {
+      try {
+        const idToken = firebaseUser ? await firebaseUser.getIdToken() : null;
+        if (!active || !idToken) return;
+        const res = await fetch('/api/visionbench/live-camera/status', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const data = res.ok ? await res.json() : null;
+        if (active && data) setBackendStatus(data as LiveCameraBackendStatus);
+      } catch {
+        // Non-fatal; error surfaces cleanly if user attempts analysis.
+      }
+    })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [firebaseUser]);
 
   // Stop all active camera tracks cleanly
   const stopCamera = useCallback(() => {
