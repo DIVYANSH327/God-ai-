@@ -202,7 +202,13 @@ export const VisionBenchView: React.FC = () => {
     setLoadingInit(true);
     setErrorBanner(null);
     try {
-      const statusRes = await fetch('/api/visionbench/status');
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error('Sign in with Google to view VisionBench status and experiment history.');
+      }
+      const statusRes = await fetch('/api/visionbench/status', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       if (!statusRes.ok) {
         throw new Error('Failed to initialize VisionBench API.');
       }
@@ -214,7 +220,6 @@ export const VisionBenchView: React.FC = () => {
       );
       setSelectedAdapterId(gemini ? gemini.id : 'offline-test-harness');
 
-      const token = await getIdToken();
       if (token) {
         const genRes = await fetch('/api/visionbench/generate', {
           method: 'POST',
@@ -302,7 +307,8 @@ export const VisionBenchView: React.FC = () => {
       setDataset(data.dataset);
       setEvaluation(data.evaluation);
 
-      const statusRes = await fetch('/api/visionbench/status');
+      const statusHeaders = await requireAuthHeaders();
+      const statusRes = await fetch('/api/visionbench/status', { headers: statusHeaders });
       if (statusRes.ok) {
         const statusData = await statusRes.json();
         setHistory(statusData.experimentHistory ?? []);
@@ -338,7 +344,8 @@ export const VisionBenchView: React.FC = () => {
       if (data.dataset?.scenes?.[0]) {
         setSelectedSceneId(data.dataset.scenes[0].sceneId);
       }
-      const statusRes = await fetch('/api/visionbench/status');
+      const statusHeaders = await requireAuthHeaders();
+      const statusRes = await fetch('/api/visionbench/status', { headers: statusHeaders });
       if (statusRes.ok) {
         const statusData = await statusRes.json();
         setHistory(statusData.experimentHistory ?? []);
