@@ -257,6 +257,7 @@ function safeParseJson<T>(raw: string | undefined, fallback: T): T {
 }
 
 async function createCommanderPlan(params: {
+  signal: AbortSignal;
   objective: string;
   targetScope: string;
   authorizedScopeConfirmed: boolean;
@@ -312,11 +313,12 @@ Rules:
 - Only select agent IDs from the Enabled Specialist Agents list.`;
 
     const resp = await withGeminiTimeoutAndRetry(
-      () =>
+      (abortSignal) =>
         ai.models.generateContent({
           model,
           contents: prompt,
           config: {
+            abortSignal,
             systemInstruction:
               'You are GOD Commander, the central multi-agent orchestrator inside GOD-X. Output valid JSON plans only.',
             responseMimeType: 'application/json',
@@ -343,7 +345,7 @@ Rules:
             },
           },
         }),
-      { operationName: 'multi_agent_commander_plan' }
+      { operationName: 'multi_agent_commander_plan', signal: params.signal }
     );
 
     const parsed = safeParseJson<{ steps?: CommanderPlanStep[] }>(resp.text, {});
@@ -776,11 +778,12 @@ ${
         const ai = getServerGeminiClient();
         const model = resolveGeminiModel();
         const response = await withGeminiTimeoutAndRetry(
-          () =>
+          (abortSignal) =>
             ai.models.generateContent({
               model,
               contents: prompt,
               config: {
+                abortSignal,
                 systemInstruction: `${params.spec.systemInstructions}
 
 STRICT EVIDENCE DISCIPLINE:
@@ -976,6 +979,7 @@ STRICT EVIDENCE DISCIPLINE:
 }
 
 async function synthesizeCommanderResult(params: {
+  signal: AbortSignal;
   objective: string;
   outputs: SpecialistTaskOutput[];
   requiresHumanApproval: boolean;
@@ -1026,11 +1030,12 @@ Synthesize a single unified Commander response that:
 4. Extracts up to 6 clean knowledge relationships (sourceEntity -> relation -> targetEntity) grounded in this mission.`;
 
     const resp = await withGeminiTimeoutAndRetry(
-      () =>
+      (abortSignal) =>
         ai.models.generateContent({
           model,
           contents: prompt,
           config: {
+            abortSignal,
             systemInstruction:
               'You are GOD Commander inside GOD-X. Correlate specialist findings calmly, honestly, and accurately. Never fabricate observations or claim unimplemented actions.',
             responseMimeType: 'application/json',
@@ -1058,7 +1063,7 @@ Synthesize a single unified Commander response that:
             },
           },
         }),
-      { operationName: 'multi_agent_synthesis' }
+      { operationName: 'multi_agent_synthesis', signal: params.signal }
     );
 
     const parsed = safeParseJson<{
@@ -1245,6 +1250,7 @@ export async function runGodCommanderMission(
         tokensEstimated: 120,
       }
     : await createCommanderPlan({
+        signal: control.abortController.signal,
         objective: safety.sanitizedObjective,
         targetScope: missionRecord.targetScope,
         authorizedScopeConfirmed: missionRecord.authorizedScopeConfirmed,
@@ -1494,6 +1500,7 @@ export async function runGodCommanderMission(
     missionRecord.status = completed.length > 0 ? 'completed' : 'failed';
   } else {
     const synthesis = await synthesizeCommanderResult({
+      signal: control.abortController.signal,
       objective: missionRecord.objective,
       outputs: missionRecord.outputs,
       requiresHumanApproval: safety.requiresHumanApproval,
@@ -1518,6 +1525,13 @@ export async function runGodCommanderMission(
       : 'failed';
   }
 
+  // Synthesis can finish via its fallback after the operator cancels.
+  if (control.cancelled && missionRecord.status !== 'cancelled') {
+    missionRecord.status = 'cancelled';
+    missionRecord.unifiedAnswer = 'Mission cancelled during synthesis.';
+    missionRecord.executiveSummary = 'Mission cancelled.';
+    missionRecord.knowledgeRelationships = [];
+  }
   missionRecord.consumption.elapsedMs = Date.now() - startedMs;
   missionRecord.updatedAtMs = Date.now();
   control.status = missionRecord.status;

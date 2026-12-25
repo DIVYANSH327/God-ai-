@@ -223,3 +223,27 @@ describe('Centralized Server-Side Gemini Client', () => {
     );
   });
 });
+
+it('passes a live attempt signal to Interactions and cancels without a retry', async () => {
+  const caller = new AbortController();
+  let attempts = 0;
+  let observedAbort = false;
+  const client = {
+    interactions: {
+      create: (_payload: unknown, options: { signal: AbortSignal }) => {
+        attempts++;
+        return new Promise((_, reject) => {
+          options.signal.addEventListener('abort', () => {
+            observedAbort = true;
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      },
+    },
+  } as unknown as NonNullable<Parameters<typeof askGemini>[1]>['client'];
+  const pending = askGemini('Cancel this request', { client, signal: caller.signal, timeoutMs: 500 });
+  caller.abort();
+  await assert.rejects(pending);
+  assert.equal(observedAbort, true);
+  assert.equal(attempts, 1);
+});

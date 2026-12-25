@@ -375,13 +375,13 @@ export async function askGemini(prompt: string, options?: AskGeminiOptions): Pro
 
   try {
     const interaction = await withGeminiTimeoutAndRetry(
-      async () =>
+      async (signal) =>
         ai.interactions.create({
           model,
           input: trimmedPrompt,
           ...(options?.systemInstruction ? { system_instruction: options.systemInstruction } : {}),
           store: false,
-        }),
+        }, { signal }),
       {
         timeoutMs: options?.timeoutMs,
         maxRetries: options?.maxRetries,
