@@ -235,7 +235,6 @@ async function startServer() {
   app.use('/api/repair', repairRouter);
   app.use('/api/automation', automationRouter);
 
-  // Read-only minimal non-sensitive health endpoint (zero secrets, emails, or KMS details)
   // Public liveness endpoint intentionally reveals no runtime configuration or module inventory.
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, status: 'ready' });
