@@ -68,7 +68,7 @@ export interface VoiceTranscribeResult {
 export interface VoiceProviderAdapter {
   readonly id: VoiceProviderKind;
   readonly name: string;
-  getStatus(signal?: AbortSignal): Promise<VoiceProviderCapabilities>;
+  getStatus(signal?: AbortSignal, idToken?: string): Promise<VoiceProviderCapabilities>;
   converse(request: VoiceConverseRequest): Promise<VoiceConverseResult>;
   synthesizeSpeech(request: VoiceSpeakRequest): Promise<VoiceSpeakResult>;
   transcribeAudio(request: VoiceTranscribeRequest): Promise<VoiceTranscribeResult>;
@@ -374,9 +374,12 @@ export class GeminiNeuralVoiceAdapter implements VoiceProviderAdapter {
       : (...args) => globalThis.fetch(...args);
   }
 
-  async getStatus(signal?: AbortSignal): Promise<VoiceProviderCapabilities> {
+  async getStatus(signal?: AbortSignal, idToken?: string): Promise<VoiceProviderCapabilities> {
     try {
-      const res = await this.fetchImpl('/api/voice/status', { signal });
+      const res = await this.fetchImpl('/api/voice/status', {
+        signal,
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+      });
       if (!res.ok) {
         throw mapHttpFailure(res.status, `Voice status check failed (HTTP ${res.status}).`);
       }
