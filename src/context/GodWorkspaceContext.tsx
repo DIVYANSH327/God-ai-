@@ -426,23 +426,35 @@ export function GodWorkspaceProvider({ children }: { children: React.ReactNode }
   const [failedGeneration, setFailedGeneration] = useState<FailedChatGeneration | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
 
-  // Fetch non-sensitive backend system info
+  // Fetch detailed backend system info only after Firebase authentication.
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/system/info')
+    if (!firebaseUser) {
+      setSystemInfo(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    void firebaseUser
+      .getIdToken()
+      .then((idToken) =>
+        fetch('/api/system/info', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+      )
       .then((res) => (res.ok ? res.json() : null))
       .then((data: SystemServerInfo | null) => {
-        if (!cancelled && data) {
-          setSystemInfo(data);
-        }
+        if (!cancelled && data) setSystemInfo(data);
       })
       .catch(() => {
-        // Non-fatal
+        // Non-fatal; detailed metadata is unavailable without a valid session.
       });
+
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [firebaseUser]);
 
   // Validate Firestore connection & listen to Firebase Auth
   useEffect(() => {
