@@ -61,11 +61,9 @@ import {
   getQuantumShield,
   initializeQuantumShieldAsync,
 } from './src/server/quantumShieldCrypto.ts';
-import { ManagedSoftwareKekProvider } from './src/server/kms/kmsProvider.ts';
 import { resolvePostgresTlsConfig } from './src/db/postgresConfig.ts';
 import { createEmergencyStopGuard } from './src/db/securityPolicyRepository.ts';
 import {
-  isManagedContainerRuntime,
   registerGracefulShutdown,
   resolveBindConfig,
 } from './src/server/localRuntime.ts';
@@ -198,38 +196,10 @@ async function startServer() {
     resolvePostgresTlsConfig(process.env);
   }
 
-  // V-02 & V-04 Startup Guard: eagerly initialize durable SecurityStateStore and Quantum Shield
-  // before configuring routes or binding the HTTP socket.
-  // - If GOD_KMS_KEY_RESOURCE is set (valid or invalid), validate and enforce Cloud KMS fail-closed.
-  // - Outside managed Cloud Run runtimes (or when GOD_REQUIRE_CLOUD_KMS=true), missing
-  //   GOD_KMS_KEY_RESOURCE fails closed in production before binding the HTTP socket.
-  // - In managed Cloud Run runtimes without GOD_KMS_KEY_RESOURCE provisioned, fall back explicitly
-  //   to an in-memory software KEK provider with a clear startup notice while keeping durable
-  //   PostgreSQL/Firestore security state mandatory.
-  const configuredKms = (process.env.GOD_KMS_KEY_RESOURCE ?? '').trim();
-  const requireCloudKms = process.env.GOD_REQUIRE_CLOUD_KMS?.trim().toLowerCase() === 'true';
-  const useManagedSoftwareKek =
-    process.env.NODE_ENV === 'production' &&
-    !configuredKms &&
-    !requireCloudKms &&
-    isManagedContainerRuntime(process.env);
-
-  if (useManagedSoftwareKek) {
-    console.warn(
-      '[GOD-X SECURITY NOTICE] GOD_KMS_KEY_RESOURCE is not configured in this managed container runtime. ' +
-        'Starting with in-memory software KEK envelope encryption backed by durable shared security state. ' +
-        'Set GOD_KMS_KEY_RESOURCE (and optionally GOD_REQUIRE_CLOUD_KMS=true) to enforce Google Cloud KMS.'
-    );
-  }
-
-  await initializeQuantumShieldAsync(
-    useManagedSoftwareKek
-      ? {
-          kmsProvider: new ManagedSoftwareKekProvider(),
-          allowManagedSoftwareKek: true,
-        }
-      : undefined
-  );
+  // Production startup is fail-closed: Quantum Shield must use the configured,
+  // durable Google Cloud KMS provider. Managed-container detection is not a reason
+  // to downgrade envelope encryption to an in-memory software KEK.
+  await initializeQuantumShieldAsync();
   console.log('[GOD-X] Security state store & Quantum Shield initialized.');
 
   const app = express();
