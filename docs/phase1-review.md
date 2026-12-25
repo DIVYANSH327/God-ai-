@@ -68,3 +68,11 @@ Linux x64, Node 22.22.0 and PostgreSQL 16.16 on loopback. Direct git transport f
 * Bounded file concurrency and the Node loader passed the existing checks on rerun. A subsequent run exposed a race between printing readiness and registering SIGINT. The CLI now registers listeners first. The new emergency-stop test fixture was corrected to use the actual engaged field.
 * Final npm test yielded 218 passes, zero failures and two skips out of 220. Live Gemini streaming and the Cloud SQL socket test were skipped. All seven Python tests passed. TypeScript and the Vite production bundle passed. Vite warned about large chunks and future native configuration loading.
 * No real Gemini charges, live KMS verification, native Windows run, browser interaction test, Firebase emulator run or production rollout. Keep the phase gate open until cloud controls, PR #1, platform validation and CI evidence have been reviewed.
+
+## Integration verification on 2026-12-25
+
+The verification branch combines diagnostics 3624dc7 and security PR #1 e45c149. Neither source branch was changed. The notes above describe the earlier diagnostics-only revision. The combined revision removes the production software key fallback. Its managed startup test now sets a Cloud SQL socket path and checks that missing KMS configuration stops startup before database access. This exercises the configuration guard without a live cloud socket.
+
+Tested tree 7b8b13044102d372c0badf419cb7cf47c34ccee8 on Linux, Node 22.22.0 and dedicated PostgreSQL 16.16. Of 221 Node tests, 220 passed, zero failed and only the live Gemini streaming probe was skipped. Seven Python tests, TypeScript and Vite production build passed. The seven Windows and Freefall smoke cases passed on Linux. The workflow includes a native Windows job which still needs hosted evidence.
+
+Release gates remain open. On a staging project, verify Cloud KMS wrap and unwrap across a restart and denial on missing IAM access. Verify real Cloud SQL transport and persistent state. Register the Firebase web app with App Check, coordinate browser token handling and API verification, and check rejection of missing and invalid tokens separately from user authentication. Confirm live Gemini streaming with a capped test account. Do not infer any of those results from local tests.
