@@ -1,5 +1,9 @@
 name: Phase 1 regression
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [verify/phase1-security-integration]
 permissions:
   contents: read
 jobs:
@@ -33,3 +37,20 @@ jobs:
       - run: npm run build
       - if: always()
         run: docker rm -f godx-pg
+
+  windows-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - run: npm install -g bun@1.5.0
+      - run: bun install --frozen-lockfile
+      - run: node bin/godx.mjs version
+      - run: node --import tsx --test --test-name-pattern="Windows|Freefall" src/cli/cli.test.ts src/shared/freefallTrace.test.ts
+      - run: npm run lint
+      - run: npm run build

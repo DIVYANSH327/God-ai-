@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { describe, it } from 'node:test';
+import { DevelopmentKmsProvider } from './kms/kmsProvider.ts';
 import {
   ARGON2ID_MIN_FLOOR,
   QuantumShieldEngine,
@@ -16,6 +17,17 @@ describe('GOD Quantum Shield v1.0 Cryptographic Engine', () => {
     assert.throws(
       () => new QuantumShieldEngine({ nodeEnv: 'production' }),
       /GOD_KMS_KEY_RESOURCE/i
+    );
+  });
+
+  it('rejects development software KEK providers in production even when explicitly injected', () => {
+    const developmentProvider = new DevelopmentKmsProvider({ nodeEnv: 'development' });
+    assert.throws(
+      () => new QuantumShieldEngine({
+        nodeEnv: 'production',
+        kmsProvider: developmentProvider,
+      }),
+      /Production requires a Google Cloud KMS provider/i
     );
   });
 

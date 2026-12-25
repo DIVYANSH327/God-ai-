@@ -155,83 +155,23 @@ describe('Phase 1 Remediation — V-02 Production KMS Fail-Closed Startup', () =
     assert.doesNotMatch(result.stdout, /server listening on/i);
   });
 
-  it('boots cleanly in managed Cloud Run without GOD_KMS_KEY_RESOURCE when durable Postgres socket is available and reports cloudKmsConfigured=false', async (t) => {
-    if (!process.env.SQL_HOST?.startsWith('/app/cloudsql/')) {
-      t.skip('No /app/cloudsql/ Cloud SQL proxy socket in this environment');
-      return;
-    }
-
-    const port = 3986;
-    const child = spawn(process.execPath, ['server.ts'], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        NODE_ENV: 'production',
-        PORT: String(port),
-        K_SERVICE: 'copnative',
-        K_REVISION: 'copnative-test-003',
-        GOD_KMS_KEY_RESOURCE: '',
-        GOD_REQUIRE_CLOUD_KMS: '',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+  it('requires Cloud KMS on managed Cloud Run even with a Cloud SQL socket configured', async () => {
+    const result = await runServerSubprocess({
+      ...STANDALONE_ENV_RESET,
+      NODE_ENV: 'production',
+      PORT: '3986',
+      K_SERVICE: 'copnative',
+      K_REVISION: 'copnative-test-003',
+      SQL_HOST: '/app/cloudsql/godx-test:asia-south1:postgres',
+      SQL_SSL_MODE: undefined,
+      GOD_SECURITY_STATE_BACKEND: 'postgres',
+      GOD_KMS_KEY_RESOURCE: '',
+      GOD_REQUIRE_CLOUD_KMS: '',
     });
-
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          reject(new Error(`Timed out waiting for server to bind.\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-        }, 12_000);
-
-        child.stdout.on('data', () => {
-          if (stdout.includes(`:${port}`)) {
-            clearTimeout(timeout);
-            resolve();
-          }
-        });
-        child.on('exit', (code) => {
-          clearTimeout(timeout);
-          reject(new Error(`Server exited prematurely with code ${code}.\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-        });
-      });
-
-      assert.match(stderr, /GOD_KMS_KEY_RESOURCE is not configured/i);
-
-      const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
-      assert.equal(healthRes.status, 200);
-      const healthBody = (await healthRes.json()) as { ok: boolean; status: string };
-      assert.equal(healthBody.ok, true);
-      assert.equal(healthBody.status, 'ready');
-
-      const qsHealthRes = await fetch(`http://127.0.0.1:${port}/api/quantum-shield/health`);
-      assert.equal(qsHealthRes.status, 200);
-      const qsHealthBody = (await qsHealthRes.json()) as {
-        cloudKmsConfigured: boolean;
-        durableSharedStateEnabled: boolean;
-      };
-      assert.equal(qsHealthBody.cloudKmsConfigured, false);
-      assert.equal(qsHealthBody.durableSharedStateEnabled, true);
-    } finally {
-      child.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        const killTimer = setTimeout(() => {
-          child.kill('SIGKILL');
-          resolve();
-        }, 3000);
-        child.on('exit', () => {
-          clearTimeout(killTimer);
-          resolve();
-        });
-      });
-    }
+    assert.equal(result.signal, null);
+    assert.ok(result.exitCode !== null && result.exitCode > 0);
+    assert.match(result.stderr, /GOD_KMS_KEY_RESOURCE is required in production/i);
+    assert.doesNotMatch(result.stdout, /server listening on|:3986/);
   });
 });
 

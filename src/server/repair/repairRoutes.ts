@@ -210,7 +210,7 @@ export function createServerIntelligenceRouters(options: ServerIntelligenceRoute
     async (req: AuthenticatedRequest, res: Response) => {
       const targetId = cleanStr(req.body?.targetId, 'local-godx-host', 64);
       const application = cleanStr(req.body?.application, 'god-x', 64);
-      if (!isAllowedTarget(targetId, req.authUser, false)) {
+      if (!isAllowedTarget(targetId, req.authUser, true)) {
         res.status(403).json({ error: 'Target belongs to another operator.' });
         return;
       }
