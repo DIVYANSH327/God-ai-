@@ -1,3 +1,4 @@
+import { freefallDiagnostics } from './freefallDiagnostics.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   DEFAULT_EXECUTION_BUDGET,
@@ -84,6 +85,9 @@ export function createMultiAgentRouter(
       })),
     });
   });
+
+  router.post('/freefall/diagnostics', requireVerifiedFirebaseUser, enforceEmergencyStop,
+    missionExecuteRateLimit, freefallDiagnostics);
 
   // Live active/recent mission runs owned by signed-in user
   router.get(

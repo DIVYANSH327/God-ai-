@@ -305,3 +305,43 @@ test('Step 2 Hardening: operation-specific rate limits enforce 429 + Retry-After
     assert.ok(!healthText.includes('GOD_KMS_KEY_RESOURCE'));
   });
 });
+
+test('Freefall diagnostics require authentication, stop clearance and quota before returning audited metrics', async () => {
+  const app = express();
+  app.use(express.json());
+  const store = createAllowAllEmergencyStopStore();
+  let blocked = false;
+  let allowed = true;
+  const read = store.getEffectiveState;
+  store.getEffectiveState = async uid => ({ ...(await read(uid)), engaged: blocked });
+  app.use('/api/agents', createMultiAgentRouter(mockRoleAuth, {
+    emergencyStopStore: store,
+    consumeRateLimit: async () => ({ allowed, remaining: 0, limit: 10, retryAfterSec: 12 }),
+  }));
+  const clocks = { observation: 50, transport: 80, inference: 120, dispatch: 20,
+    app_response: null, feedback: null, line: 50, total: 320 };
+  const samples = [clocks, { ...clocks, inference: 240, total: 440, feedback: 500 }];
+  await withServer(app, async url => {
+    const submit = (body: unknown, auth = true) => fetch(url + '/api/agents/freefall/diagnostics', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: 'Bearer trace-owner' } : {}) },
+      body: JSON.stringify(body),
+    });
+    assert.equal((await submit({ samples }, false)).status, 401);
+    blocked = true;
+    assert.equal((await submit({ samples })).status, 423);
+    blocked = false;
+    allowed = false;
+    assert.equal((await submit({ samples })).status, 429);
+    allowed = true;
+    assert.equal((await submit({ samples, command: 'private' })).status, 400);
+    const response = await submit({ samples });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const report = await response.json();
+    assert.match(report.auditId, /^dcaud-/);
+    assert.equal(report.slowest, 'inference');
+    assert.deepEqual(report.metrics[2], { clock: 'inference', observed: 2, p50: 120, p95: 240 });
+    assert.deepEqual(report.metrics[5], { clock: 'app_response', observed: 0, p50: null, p95: null });
+  });
+});

@@ -731,7 +731,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
     const activeModulesCount = modules.filter((m) => m.implemented).length;
     const artexPath = resolveDefaultArtexDir({ env });
 
-    writer.write(
+    const announceReady = () => writer.write(
       [
         '',
         `  ${s.bold(s.green('GOD-X IS READY.'))}`,
@@ -750,6 +750,7 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
     );
 
     if (options.detach) {
+      announceReady();
       childProcess.unref();
       return {
         exitCode: 0,
@@ -798,6 +799,9 @@ export async function startGodxServer(options: StartServerOptions): Promise<Star
         );
         resolve(code ?? 0);
       });
+
+      // A parent may send SIGINT immediately after reading the readiness line.
+      announceReady();
     });
 
     return {

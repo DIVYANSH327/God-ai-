@@ -1,3 +1,4 @@
+import { FreefallDiagnostics } from '../components/FreefallDiagnostics';
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -214,6 +215,8 @@ export const AgentCommandView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {firebaseUser && <FreefallDiagnostics key={firebaseUser.uid} user={firebaseUser} />}
 
       {/* Pending Human Approval Queue (shown only when approvals exist) */}
       {pendingApprovals.length > 0 && (
