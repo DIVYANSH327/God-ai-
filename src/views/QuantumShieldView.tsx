@@ -73,26 +73,21 @@ export const QuantumShieldView: React.FC = () => {
       }
       setPublicHealth(healthData);
 
-      {
-        const statusResp = await fetch('/api/quantum-shield/status', {
-          headers: authHeaders,
-        });
-        if (statusResp.ok) {
-          const data = (await statusResp.json()) as QuantumShieldStatusSnapshot;
-          setSnapshot(data);
-          setAdminTelemetryRestricted(false);
-          return;
-        }
-        if (statusResp.status === 401 || statusResp.status === 403) {
-          setSnapshot(null);
-          setAdminTelemetryRestricted(true);
-          return;
-        }
-        throw new Error(`Quantum Shield status check failed (HTTP ${statusResp.status}).`);
+      const statusResp = await fetch('/api/quantum-shield/status', {
+        headers: authHeaders,
+      });
+      if (statusResp.ok) {
+        const data = (await statusResp.json()) as QuantumShieldStatusSnapshot;
+        setSnapshot(data);
+        setAdminTelemetryRestricted(false);
+        return;
       }
-
-      setSnapshot(null);
-      setAdminTelemetryRestricted(true);
+      if (statusResp.status === 401 || statusResp.status === 403) {
+        setSnapshot(null);
+        setAdminTelemetryRestricted(true);
+        return;
+      }
+      throw new Error(`Quantum Shield status check failed (HTTP ${statusResp.status}).`);
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to reach Quantum Shield backend endpoint.'
