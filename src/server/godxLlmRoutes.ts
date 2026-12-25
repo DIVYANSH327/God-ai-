@@ -185,8 +185,8 @@ export function createGodxLlmRouter(options: GodxLlmRouterOptions): Router {
     consume: consumeRateLimit,
   });
 
-  // Read-only overview of the GOD-X LLM v0.2 subsystem (no secrets, no paid actions, no auto GPU launch)
-  router.get('/overview', (_req: Request, res: Response) => {
+  // Detailed model, provider, and dataset inventory is restricted to verified users.
+  router.get('/overview', options.requireVerifiedUser, (_req: Request, res: Response) => {
     const geminiConfigured = checkGemini();
     const providers = buildRuntimeProviderDescriptors({
       geminiConfigured,
