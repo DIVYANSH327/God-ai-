@@ -418,16 +418,14 @@ export function createDigitalCoreRouter(options: DigitalCoreRouterOptions): Rout
   // Device heartbeat authenticated strictly by device credential (constant-time SHA-256) with per-device rate limit
   router.post(
     '/devices/:deviceId/heartbeat',
+    // Apply a coarse IP bucket before credential verification. Never let an
+    // unauthenticated caller consume another device's identity-specific quota.
     async (req: Request, res: Response, next) => {
-      const safeDeviceId = String(req.params.deviceId || '').trim().slice(0, 80);
-      const principalId = safeDeviceId
-        ? `device:${safeDeviceId}`
-        : `ip:${req.ip || 'unknown'}`;
       try {
         const rate = await consumeRateLimit({
-          principalId,
-          operation: 'digital_core_device_heartbeat',
-          maxRequests: 60,
+          principalId: `ip:${req.ip || 'unknown'}`,
+          operation: 'digital_core_device_heartbeat_ip',
+          maxRequests: 120,
           windowMs: 60_000,
         });
         res.setHeader('X-RateLimit-Limit', String(rate.limit));
@@ -435,7 +433,7 @@ export function createDigitalCoreRouter(options: DigitalCoreRouterOptions): Rout
         if (!rate.allowed) {
           res.setHeader('Retry-After', String(rate.retryAfterSec));
           res.status(429).json({
-            error: `Rate limit exceeded for device heartbeat (${rate.limit} req/60s). Retry in ${rate.retryAfterSec}s.`,
+            error: `Heartbeat request rate limit exceeded (${rate.limit} req/60s). Retry in ${rate.retryAfterSec}s.`,
           });
           return;
         }
@@ -465,6 +463,31 @@ export function createDigitalCoreRouter(options: DigitalCoreRouterOptions): Rout
         res.status(401).json({ error: result.reason });
         return;
       }
+
+      // Consume the per-device bucket only after the credential is verified.
+      try {
+        const rate = await consumeRateLimit({
+          principalId: `device:${result.device.id}`,
+          operation: 'digital_core_device_heartbeat',
+          maxRequests: 60,
+          windowMs: 60_000,
+        });
+        res.setHeader('X-RateLimit-Limit', String(rate.limit));
+        res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
+        if (!rate.allowed) {
+          res.setHeader('Retry-After', String(rate.retryAfterSec));
+          res.status(429).json({
+            error: `Rate limit exceeded for device heartbeat (${rate.limit} req/60s). Retry in ${rate.retryAfterSec}s.`,
+          });
+          return;
+        }
+      } catch {
+        res.status(503).json({
+          error: 'Rate-limiting security state store is temporarily unavailable. Request rejected fail-closed.',
+        });
+        return;
+      }
+
       res.json({ ok: true, device: result.device });
     }
   );
