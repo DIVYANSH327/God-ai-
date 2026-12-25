@@ -134,7 +134,7 @@ export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
   });
 
   // Live Camera Vision AI — Read-only status (no secrets, no private data)
-  router.get('/live-camera/status', (_req: Request, res: Response) => {
+  router.get('/live-camera/status', options.requireVerifiedUser, (_req: Request, res: Response) => {
     const configuredModel = resolveConfiguredVisionModel();
     const geminiConfigured = isLiveGeminiVisionConfigured();
     res.json({
@@ -211,7 +211,7 @@ export function createVisionBenchRouter(options: VisionBenchRouterOptions) {
   };
 
   // 1. Status, available adapters & recent experiment history
-  router.get('/status', (_req: Request, res: Response) => {
+  router.get('/status', options.requireVerifiedUser, (_req: Request, res: Response) => {
     const defaultDataset = getOrCreateDataset(DEFAULT_BASE_SEED, 24);
     res.json({
       name: 'GOD-X VisionBench Pro',
