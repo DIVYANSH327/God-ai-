@@ -46,8 +46,8 @@ export function createMultiAgentRouter(
     actionLabel: 'multi-agent mission execution',
   });
 
-  // Read-only non-sensitive registry & architecture metadata
-  router.get('/registry', (_req: Request, res: Response) => {
+  // Internal agent inventory and provider state are available only to verified users.
+  router.get('/registry', requireVerifiedFirebaseUser, (_req: Request, res: Response) => {
     const geminiConfigured = Boolean(
       process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
     );
