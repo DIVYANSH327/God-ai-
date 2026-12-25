@@ -142,8 +142,8 @@ export function createKaggleRouter(
     next(err);
   });
 
-  // GET /api/integrations/kaggle/health — never reveals secrets
-  router.get('/health', async (_req: Request, res: Response) => {
+  // Detailed integration health exposes internal project/configuration metadata; restrict it to admins.
+  router.get('/health', requireVerifiedAdmin, async (_req: Request, res: Response) => {
     const ingestTokenConfigured = Boolean(process.env.GOD_INGEST_TOKEN?.trim());
     const fb = getFirebaseConfigurationState();
     const geminiConfigured = Boolean(
