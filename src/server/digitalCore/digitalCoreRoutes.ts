@@ -459,8 +459,8 @@ export function createDigitalCoreRouter(options: DigitalCoreRouterOptions): Rout
             ? req.headers['x-god-device-cert']
             : undefined,
       });
-      if (!result.verified) {
-        res.status(401).json({ error: result.reason });
+      if (!result.verified || !result.device) {
+        res.status(401).json({ error: result.reason || 'Device credential could not be verified.' });
         return;
       }
 
